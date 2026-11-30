@@ -1,6 +1,7 @@
 from __future__ import annotations
-import argparse, json, re, time
-from concurrent.futures import ThreadPoolExecutor
+import argparse, json, os, re, time
+from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor, Future
 from http.client import IncompleteRead
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -53,6 +54,8 @@ def _probe(url: str, timeout: int=12, method: str="GET", data: bytes|None=None, 
     return {"status":"unreachable","http_status":None,"error":str(last) if last else "probe failed","attempts":max(1,retries)}
 
 def _row(provider, company, target, result, **extra):
+    if isinstance(result, Future):
+        return {"provider":provider,"company":company,"target":target,"_pending_probe":result,**extra}
     return {"provider":provider,"company":company,"target":target,**result,**extra}
 
 def run(path: str="data/job_sources.json", timeout: int=12) -> dict:
@@ -86,85 +89,100 @@ def run(path: str="data/job_sources.json", timeout: int=12) -> dict:
     if career_units:
         with ThreadPoolExecutor(max_workers=min(16,len(career_units))) as pool:
             rows.extend(pool.map(_validate_career,career_units))
-    for x in cfg.get("greenhouse",[]):
-        url=f'https://boards-api.greenhouse.io/v1/boards/{x["board_token"]}/jobs'
-        rows.append(_row("greenhouse",x.get("company") or x["board_token"],url,_probe(url,timeout)))
-    for x in cfg.get("lever",[]):
-        url=f'https://api.lever.co/v0/postings/{x["site"]}?mode=json&limit=1'
-        rows.append(_row("lever",x.get("company") or x["site"],url,_probe(url,timeout)))
-    for x in cfg.get("ashby",[]):
-        board_name=quote(str(x["board_name"]).strip(),safe="")
-        url=f'https://api.ashbyhq.com/posting-api/job-board/{board_name}'
-        rows.append(_row("ashby",x.get("company") or x["board_name"],url,_probe(url,timeout)))
-    for x in cfg.get("smartrecruiters",[]):
-        ident=x.get("company_identifier") or x.get("identifier")
-        url=f'https://api.smartrecruiters.com/v1/companies/{ident}/postings?limit=1&offset=0'
-        rows.append(_row("smartrecruiters",x.get("company") or ident,url,_probe(url,timeout)))
-    for x in cfg.get("workday",[]):
-        url=f'https://{x["host"].strip("/")}/wday/cxs/{x["tenant"]}/{x["site"]}/jobs'
-        body=json.dumps({"appliedFacets":{},"limit":1,"offset":0,"searchText":"Data Engineer"}).encode()
-        rows.append(_row("workday",x.get("company") or x["tenant"],url,_probe(url,timeout,method="POST",data=body,headers={"Content-Type":"application/json"})))
-    for provider in ("successfactors","icims","oracle"):
-        for x in cfg.get(provider,[]):
-            url=x.get("base_url") or x.get("search_url") or x.get("careers_url") or x.get("original_url")
+    # Run independent ATS/provider probes concurrently. Discovery never waits
+    # for this audit: the standalone health workflow owns its own time budget.
+    with ThreadPoolExecutor(max_workers=max(1,min(32,int(os.getenv("SOURCE_HEALTH_MAX_WORKERS","20"))))) as probe_pool:
+        def _async_probe(*args, **kwargs):
+            return probe_pool.submit(_probe,*args,**kwargs)
+        for x in cfg.get("greenhouse",[]):
+            url=f'https://boards-api.greenhouse.io/v1/boards/{x["board_token"]}/jobs'
+            rows.append(_row("greenhouse",x.get("company") or x["board_token"],url,_async_probe(url,timeout)))
+        for x in cfg.get("lever",[]):
+            url=f'https://api.lever.co/v0/postings/{x["site"]}?mode=json&limit=1'
+            rows.append(_row("lever",x.get("company") or x["site"],url,_async_probe(url,timeout)))
+        for x in cfg.get("ashby",[]):
+            board_name=quote(str(x["board_name"]).strip(),safe="")
+            url=f'https://api.ashbyhq.com/posting-api/job-board/{board_name}'
+            rows.append(_row("ashby",x.get("company") or x["board_name"],url,_async_probe(url,timeout)))
+        for x in cfg.get("smartrecruiters",[]):
+            ident=x.get("company_identifier") or x.get("identifier")
+            url=f'https://api.smartrecruiters.com/v1/companies/{ident}/postings?limit=1&offset=0'
+            rows.append(_row("smartrecruiters",x.get("company") or ident,url,_async_probe(url,timeout)))
+        for x in cfg.get("workday",[]):
+            url=f'https://{x["host"].strip("/")}/wday/cxs/{x["tenant"]}/{x["site"]}/jobs'
+            body=json.dumps({"appliedFacets":{},"limit":1,"offset":0,"searchText":"Data Engineer"}).encode()
+            rows.append(_row("workday",x.get("company") or x["tenant"],url,_async_probe(url,timeout,method="POST",data=body,headers={"Content-Type":"application/json"})))
+        for provider in ("successfactors","icims","oracle"):
+            for x in cfg.get(provider,[]):
+                url=x.get("base_url") or x.get("search_url") or x.get("careers_url") or x.get("original_url")
+                if not url:
+                    rows.append(_row(provider,x.get("company") or provider,"",{"status":"configured","http_status":None},coverage_status="CONFIGURED"))
+                    continue
+                rows.append(_row(provider,x.get("company") or provider,url,_async_probe(url,timeout)))
+        for x in cfg.get("eightfold",[]):
+            url=x.get("careers_url") or x.get("search_url") or x.get("base_url") or x.get("original_url")
             if not url:
-                rows.append(_row(provider,x.get("company") or provider,"",{"status":"configured","http_status":None},coverage_status="CONFIGURED"))
+                rows.append(_row("eightfold",x.get("company") or "eightfold","",{"status":"configured","http_status":None},coverage_status="CONFIGURED"))
                 continue
-            rows.append(_row(provider,x.get("company") or provider,url,_probe(url,timeout)))
-    for x in cfg.get("eightfold",[]):
-        url=x.get("careers_url") or x.get("search_url") or x.get("base_url") or x.get("original_url")
-        if not url:
-            rows.append(_row("eightfold",x.get("company") or "eightfold","",{"status":"configured","http_status":None},coverage_status="CONFIGURED"))
+            rows.append(_row("eightfold",x.get("company") or "eightfold",url,_async_probe(url,timeout)))
+        # Dedicated collectors beyond the original API-backed set still need a
+        # board-level health row for every configured tenant.
+        for provider in ("ukg","ultipro","ultipro_ukg","adp_workforce_now","avature","phenom","paylocity","workable","jazzhr","jazzhr_alt","dayforce","cornerstone","jobvite"):
+            for x in cfg.get(provider,[]):
+                url=x.get("search_url") or x.get("base_url") or x.get("careers_url") or x.get("original_url")
+                if not url:
+                    rows.append(_row(provider,x.get("company") or provider,"",{"status":"configured","http_status":None},coverage_status="CONFIGURED"))
+                    continue
+                probe=_async_probe(url,timeout)
+                rows.append(_row(provider,x.get("company") or provider,url,probe,_coverage_mode="DIRECT"))
+        # Official supplemental feeds and public discovery boards are independently
+        # reported as configured. Actual success/failure and job counts come from
+        # the collector's per-run health log; do not burn extra API quota probing.
+        for provider,label in (("hiringcafe","HiringCafe"),("himalayas","Himalayas")):
+            spec=cfg.get(provider) or {}
+            if isinstance(spec,dict) and spec.get("enabled",False):
+                rows.append(_row(provider,label,spec.get("endpoint") or "",
+                                 {"status":"configured","http_status":None},
+                                 coverage_status="DISCOVERY_ADAPTER",
+                                 collector_class="official_provider_api"))
+        for spec in cfg.get("discovery_portal",[]):
+            if isinstance(spec,dict) and spec.get("enabled",True):
+                rows.append(_row(spec.get("provider"),spec.get("company") or spec.get("provider"),
+                                 spec.get("search_url") or "",
+                                 {"status":"configured","http_status":None},
+                                 coverage_status="DISCOVERY_ADAPTER",
+                                 collector_class="discovery_only_public_board"))
+        # Every configured ATS family must appear in source health.  For providers
+        # without a dedicated API probe yet, probe the configured public board and
+        # label it fallback/configured rather than silently omitting it.
+        dedicated={"career_site","greenhouse","lever","ashby","smartrecruiters","workday","successfactors","icims","oracle","eightfold","ukg","ultipro","ultipro_ukg","adp_workforce_now","avature","phenom","paylocity","workable","jazzhr","jazzhr_alt","dayforce","cornerstone","jobvite","dice","ziprecruiter"}
+        for provider, units in cfg.items():
+            if provider in dedicated or not isinstance(units,list):
+                continue
+            for x in units:
+                if not isinstance(x,dict):
+                    continue
+                url=x.get("search_url") or x.get("base_url") or x.get("careers_url") or x.get("original_url")
+                if not url:
+                    rows.append(_row(provider,x.get("company") or provider,"",{"status":"configured","http_status":None},coverage_status="CONFIGURED"))
+                    continue
+                probe=_async_probe(url,timeout)
+                rows.append(_row(provider,x.get("company") or provider,url,probe,_coverage_mode="FALLBACK",collector_class=("direct_public_board" if provider in DIRECT_PROVIDERS else "fallback")))
+    # Resolve the futures only after the complete network queue has started,
+    # preserving existing row ordering and diagnostics.
+    for row in rows:
+        future=row.pop("_pending_probe",None)
+        if future is None:
             continue
-        rows.append(_row("eightfold",x.get("company") or "eightfold",url,_probe(url,timeout)))
-    # Dedicated collectors beyond the original API-backed set still need a
-    # board-level health row for every configured tenant.
-    for provider in ("ukg","ultipro","ultipro_ukg","adp_workforce_now","avature","phenom","paylocity","workable","jazzhr","jazzhr_alt","dayforce","cornerstone","jobvite"):
-        for x in cfg.get(provider,[]):
-            url=x.get("search_url") or x.get("base_url") or x.get("careers_url") or x.get("original_url")
-            if not url:
-                rows.append(_row(provider,x.get("company") or provider,"",{"status":"configured","http_status":None},coverage_status="CONFIGURED"))
-                continue
-            probe=_probe(url,timeout)
-            coverage="DIRECT" if probe.get("status")=="ok" else "BLOCKED"
-            rows.append(_row(provider,x.get("company") or provider,url,probe,coverage_status=coverage))
-    # Official supplemental feeds and public discovery boards are independently
-    # reported as configured. Actual success/failure and job counts come from
-    # the collector's per-run health log; do not burn extra API quota probing.
-    for provider,label in (("hiringcafe","HiringCafe"),("himalayas","Himalayas")):
-        spec=cfg.get(provider) or {}
-        if isinstance(spec,dict) and spec.get("enabled",False):
-            rows.append(_row(provider,label,spec.get("endpoint") or "",
-                             {"status":"configured","http_status":None},
-                             coverage_status="DISCOVERY_ADAPTER",
-                             collector_class="official_provider_api"))
-    for spec in cfg.get("discovery_portal",[]):
-        if isinstance(spec,dict) and spec.get("enabled",True):
-            rows.append(_row(spec.get("provider"),spec.get("company") or spec.get("provider"),
-                             spec.get("search_url") or "",
-                             {"status":"configured","http_status":None},
-                             coverage_status="DISCOVERY_ADAPTER",
-                             collector_class="discovery_only_public_board"))
-    # Every configured ATS family must appear in source health.  For providers
-    # without a dedicated API probe yet, probe the configured public board and
-    # label it fallback/configured rather than silently omitting it.
-    dedicated={"career_site","greenhouse","lever","ashby","smartrecruiters","workday","successfactors","icims","oracle","eightfold","ukg","ultipro","ultipro_ukg","adp_workforce_now","avature","phenom","paylocity","workable","jazzhr","jazzhr_alt","dayforce","cornerstone","jobvite","dice","ziprecruiter"}
-    for provider, units in cfg.items():
-        if provider in dedicated or not isinstance(units,list):
-            continue
-        for x in units:
-            if not isinstance(x,dict):
-                continue
-            url=x.get("search_url") or x.get("base_url") or x.get("careers_url") or x.get("original_url")
-            if not url:
-                rows.append(_row(provider,x.get("company") or provider,"",{"status":"configured","http_status":None},coverage_status="CONFIGURED"))
-                continue
-            probe=_probe(url,timeout)
-            if probe.get("status")=="ok":
-                coverage="DIRECT_PUBLIC_BOARD" if provider in DIRECT_PROVIDERS else "FALLBACK"
-            else:
-                coverage="BLOCKED"
-            rows.append(_row(provider,x.get("company") or provider,url,probe,coverage_status=coverage,collector_class=("direct_public_board" if provider in DIRECT_PROVIDERS else "fallback")))
+        row.update(future.result())
+        coverage_mode=row.pop("_coverage_mode",None)
+        if coverage_mode=="DIRECT":
+            row["coverage_status"]="DIRECT" if row.get("status")=="ok" else "BLOCKED"
+        elif coverage_mode=="FALLBACK":
+            row["coverage_status"]=(
+                ("DIRECT_PUBLIC_BOARD" if row["provider"] in DIRECT_PROVIDERS else "FALLBACK")
+                if row.get("status")=="ok" else "BLOCKED"
+            )
     # Surface provider families with no configured tenant instead of silently
     # omitting them from the health report. This separates collector support
     # from actual production coverage.
@@ -186,13 +204,13 @@ def run(path: str="data/job_sources.json", timeout: int=12) -> dict:
     for r in rows:
         k=r.get("coverage_status") or ("DIRECT" if (r.get("effective_status") or r.get("status"))=="ok" else "UNKNOWN")
         coverage_counts[k]=coverage_counts.get(k,0)+1
-    return {"counts":counts,"coverage_counts":coverage_counts,"provider_classes":{"direct":list(DIRECT_PROVIDERS),"fallback":list(FALLBACK_ATS_PROVIDERS)},"sources":rows}
+    return {"audited_at":datetime.now(timezone.utc).isoformat(),"counts":counts,"coverage_counts":coverage_counts,"provider_classes":{"direct":list(DIRECT_PROVIDERS),"fallback":list(FALLBACK_ATS_PROVIDERS)},"sources":rows}
 
 if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("--sources",default="data/job_sources.json")
     p.add_argument("--timeout",type=int,default=12)
-    p.add_argument("--output",default="state/source_health.json")
+    p.add_argument("--output",default="state/source_health_audit.json")
     a=p.parse_args()
     report=run(a.sources,a.timeout)
     out=ROOT/a.output; out.parent.mkdir(parents=True,exist_ok=True)

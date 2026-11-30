@@ -1,0 +1,68 @@
+name: Independent Source Health Audit
+
+# Slow exhaustive audit is NOT a production job or resume dependency.
+on:
+  schedule:
+    # 09:10 UTC = 04:10 EST / 05:10 EDT, ahead of the first Eastern slot.
+    - cron: "10 9 * * 1-5"
+  workflow_dispatch:
+
+concurrency:
+  group: independent-source-health-audit
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 115
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Restore learned ATS/source registry (read-only)
+        uses: actions/cache/restore@v4
+        with:
+          path: generated/
+          key: job-agent-state-${{ github.run_id }}
+          restore-keys: job-agent-state-
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Audit configured and learned sources with bounded concurrency
+        env:
+          SOURCE_HEALTH_MAX_WORKERS: "20"
+        run: |
+          python -m app.source_health \
+            --sources data/job_sources.json \
+            --timeout 10 \
+            --output state/source_health_audit.json
+      - name: Publish independent health audit summary
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          p=Path("state/source_health_audit.json")
+          audit=json.loads(p.read_text(encoding="utf-8"))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
+              stream.write("## Independent ATS/source health audit\n\n")
+              stream.write(f"Audited at: {audit.get('audited_at')}\n\n")
+              stream.write(f"Sources checked: {len(audit.get('sources') or [])}\n\n")
+              stream.write("Detailed per-provider health is in the artifact.\n")
+          PY
+      - name: Save latest independent audit report
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: state/source_health_audit.json
+          key: source-health-audit-${{ github.run_id }}
+      - name: Upload independent health audit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: independent-source-health-${{ github.run_number }}
+          path: state/source_health_audit.json
+          if-no-files-found: warn
+          retention-days: 14

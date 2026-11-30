@@ -12,40 +12,31 @@ on:
         required: false
         type: string
 
-# Each dispatch gets its own concurrency key. The legacy Cloudflare worker
-# emits later heartbeats that used to REPLACE the first pending slot, causing
-# the first valid run to be cancelled before it started. The guard below rejects
-# later heartbeats based on their immutable dispatch timestamp.
-concurrency:
-  group: production-job-cycle-${{ github.run_id }}
-  cancel-in-progress: false
-
 permissions:
   contents: read
   actions: read
 
 jobs:
-  production-cycle:
-    # Use a stable runner image instead of the rolling ubuntu-latest release.
-    # Production discovery and JD-specific resume preparation can exceed 90 min.
+  admission:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 15
+    outputs:
+      should_run: ${{ steps.guard.outputs.should_run }}
+      slot: ${{ steps.guard.outputs.slot }}
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Restore scheduler, ledger, discovery and source-health state
-        uses: actions/cache@v4
+      # Restore-only: do not save unmodified scheduler state from admission.
+      - name: Read most recent scheduler state
+        uses: actions/cache/restore@v4
         with:
           path: |
             generated/
             state/
           key: job-agent-state-${{ github.run_id }}
           restore-keys: job-agent-state-
-
       - name: Decide whether a production slot is due
         id: guard
         shell: bash
@@ -135,20 +126,62 @@ jobs:
               f.write("### Production scheduling decision\n\n" + explanation + "\n\n")
           PY
 
+
       - name: Stop heartbeat when no slot is due
         if: steps.guard.outputs.should_run != 'true'
         run: echo "No production slot is due; heartbeat exits successfully."
 
+  production-cycle:
+    needs: admission
+    if: needs.admission.outputs.should_run == 'true'
+    # Only expensive production holds this lock. Duplicates can skip before it.
+    concurrency:
+      group: production-job-cycle
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Restore scheduler, ledger and discovery state
+        uses: actions/cache@v4
+        with:
+          path: |
+            generated/
+            state/
+          key: job-agent-state-${{ github.run_id }}
+          restore-keys: job-agent-state-
+      - name: Restore latest independent source-health audit (optional)
+        uses: actions/cache/restore@v4
+        with:
+          path: state/source_health_audit.json
+          key: source-health-audit-current
+          restore-keys: source-health-audit-
+      - name: Report cached health audit age
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          p=Path("state/source_health_audit.json")
+          if not p.exists():
+              print("Health audit not cached; continuing using live discovery telemetry.")
+          else:
+              try:
+                  payload=json.loads(p.read_text(encoding="utf-8"))
+                  print(f"Independent audit: {payload.get('audited_at') or 'unknown date'}; sources={len(payload.get('sources') or [])}.")
+              except (OSError, ValueError):
+                  print("Audit report unreadable; continuing with live discovery telemetry.")
+          PY
       - name: Install dependencies
-        if: steps.guard.outputs.should_run == 'true'
         run: pip install -r requirements.txt
 
       - name: Run tests
-        if: steps.guard.outputs.should_run == 'true'
         run: python -m pytest -q
 
       - name: Prepare PDF renderer (bounded retries; discovery fallback)
-        if: steps.guard.outputs.should_run == 'true'
         id: renderer
         shell: bash
         run: |
@@ -184,13 +217,11 @@ jobs:
       # employer-universe-enrichment workflow independently; production consumes
       # the latest persisted company/source registry without waiting for enrichment.
 
-      - name: Audit configured source health
-        if: steps.guard.outputs.should_run == 'true'
-        run: |
-          python -m app.source_health --sources data/job_sources.json --output state/source_health.json
+      # Exhaustive health auditing is separately scheduled. This cycle writes
+      # its own per-tenant discovery ledger in state/source_health.json; the
+      # offline audit uses state/source_health_audit.json instead.
 
       - name: Run scheduled production cycle
-        if: steps.guard.outputs.should_run == 'true'
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           RESUME_LLM_MODEL: gpt-6.1-sol
@@ -212,26 +243,22 @@ jobs:
             RESUME_ARG="--no-resumes"
             echo "::warning::Resume processing deferred until PDF renderer installation succeeds."
           fi
-          python -m app.scheduled_runner --sources data/job_sources.json --accepted-slot "${{ steps.guard.outputs.slot }}" $FORCE_ARG $RESUME_ARG
+          python -m app.scheduled_runner --sources data/job_sources.json --accepted-slot "${{ needs.admission.outputs.slot }}" $FORCE_ARG $RESUME_ARG
 
       - name: Generate exhaustive source execution report
-        if: steps.guard.outputs.should_run == 'true'
         run: |
           REPORT_PATH=$(python -m app.run_report)
           echo "Source report: $REPORT_PATH"
           cat "$REPORT_PATH" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify production acceptance invariants
-        if: steps.guard.outputs.should_run == 'true'
         run: python -m app.production_acceptance
 
       - name: Repair failed source mappings for the next cycle
-        if: steps.guard.outputs.should_run == 'true'
         continue-on-error: true
         run: python -m app.source_repair --limit 20
 
       - name: Sync application queue to hosted dashboard
-        if: steps.guard.outputs.should_run == 'true'
         env:
           DASHBOARD_SYNC_TOKEN: ${{ secrets.DASHBOARD_SYNC_TOKEN }}
           DASHBOARD_SYNC_URL: https://job-dashboard-production-7436.up.railway.app/api/sync
@@ -295,7 +322,7 @@ jobs:
           fi
 
       - uses: actions/upload-artifact@v4
-        if: always() && steps.guard.outputs.should_run == 'true'
+        if: always()
         with:
           name: job-cycle-${{ github.run_number }}
           path: |
