@@ -12,8 +12,12 @@ on:
         required: false
         type: string
 
+# Each dispatch gets its own concurrency key. The legacy Cloudflare worker
+# emits later heartbeats that used to REPLACE the first pending slot, causing
+# the first valid run to be cancelled before it started. The guard below rejects
+# later heartbeats based on their immutable dispatch timestamp.
 concurrency:
-  group: production-job-cycle
+  group: production-job-cycle-${{ github.run_id }}
   cancel-in-progress: false
 
 permissions:
@@ -60,7 +64,8 @@ jobs:
           from zoneinfo import ZoneInfo
 
           from app.schedule_slots import (
-              slot_already_completed, slot_from_dispatch, validate_accepted_slot,
+              is_first_dispatch_for_slot, slot_already_completed,
+              slot_from_dispatch, validate_accepted_slot,
           )
 
           eastern = ZoneInfo("America/New_York")
@@ -107,7 +112,11 @@ jobs:
                       time.sleep(2 * (attempt + 1))
               dispatched = datetime.fromisoformat(dispatch_created_at.replace("Z", "+00:00"))
               selected = slot_from_dispatch(dispatched)
-              slot = validate_accepted_slot(selected, now) if selected else None
+              slot = (
+                  validate_accepted_slot(selected, now)
+                  if is_first_dispatch_for_slot(dispatched, selected)
+                  else None
+              )
 
           last_completed = state.get("last_completed_slot")
           due = force or (
@@ -189,6 +198,10 @@ jobs:
           RESUME_LLM_REASONING_EFFORT: medium
           RESUME_LLM_MAX_OUTPUT_TOKENS: "8000"
           PRODUCTION_CYCLE_BUDGET_SECONDS: "6000"
+          JOB_FINALIZER_BATCH_SIZE: "3"
+          JOB_FINALIZER_RESERVE_SECONDS: "1800"
+          JOB_FINALIZER_MAX_JOBS: "96"
+          JOB_MAX_RESUME_RECHECKS: "12"
         run: |
           FORCE_ARG=""
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force }}" = "true" ]; then

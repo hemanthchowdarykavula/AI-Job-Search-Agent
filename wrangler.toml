@@ -2,7 +2,9 @@ name = "ai-job-search-scheduler"
 main = "cloudflare-scheduler.js"
 compatibility_date = "2026-09-22"
 
-# Cloudflare cron is UTC. We wake frequently every day; the Worker checks
-# America/New_York and dispatches only during recovery windows after\n# 07:30, 10:00, 12:30, 15:30, 18:30 and 21:00 ET, Monday-Friday.
+# Cron executes in UTC on a heartbeat schedule. The Worker dispatches
+# only the FIRST heartbeat (within 20 minutes) after each weekday Eastern slot.
+# GitHub also rejects duplicate/later heartbeats while the Worker rollout occurs.
+# Slots: 07:30, 10:00, 12:30, 15:30, 18:30 and 21:00 ET.
 [triggers]
 crons = ["7,22,42 * * * *"]

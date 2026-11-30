@@ -223,10 +223,16 @@ def run_scheduled(sources="data/job_sources.json",ledger="generated/job_ledger.j
     if source_status.get("workday")!="ERROR" and workday_values:
         next_watermarks["workday"]=min(workday_values).isoformat()
     failed_providers=sorted(provider for provider,status in source_status.items() if status=="ERROR")
+    # An incomplete JD verification backlog is not a fully processed cycle,
+    # but discovery watermarks can still advance because the unfinished jobs
+    # are checkpointed separately for safe verification next time.
+    partial_processing=bool(summary.get("finalization_deferred") or summary.get("finalization_errors"))
+    cycle_partial=bool(failed_providers or partial_processing)
     state_update={"last_run_at":now.isoformat(),"last_completed_slot":slot,"last_mode":mode,"last_cycle_id":summary.get("cycle_id"),
                   "source_watermarks":next_watermarks,"source_unit_watermarks":next_unit_watermarks,
-                  "last_cycle_status":"PARTIAL" if failed_providers else "SUCCESS",
-                  "last_failed_providers":failed_providers}
+                  "last_cycle_status":"PARTIAL" if cycle_partial else "SUCCESS",
+                  "last_failed_providers":failed_providers,
+                  "last_deferred_finalization":summary.get("finalization_deferred",0)}
     # Keep last_successful_scan_at reserved for a cycle where every reported
     # provider completed. Partial cycles are still slot-complete because failed
     # providers retain their own older watermarks and catch up next slot.
@@ -241,7 +247,7 @@ def run_scheduled(sources="data/job_sources.json",ledger="generated/job_ledger.j
     summary["scheduler_mode"]=mode
     summary["scheduler_local_time"]=now.isoformat()
     summary["daily_final_cycle"]=active_slot==(21,0) if not force else now.hour==FINAL_HOUR
-    summary["cycle_status"]="PARTIAL" if failed_providers else "SUCCESS"
+    summary["cycle_status"]="PARTIAL" if cycle_partial else "SUCCESS"
     summary["failed_providers"]=failed_providers
     return summary
 

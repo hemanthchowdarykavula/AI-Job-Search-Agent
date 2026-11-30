@@ -1,11 +1,12 @@
 from __future__ import annotations
-import argparse,json
+import argparse,json,os,time
 from datetime import datetime,timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from app.daily_runner import run as discover_and_filter
 from app.jd_finalizer import finalize_report
 from app.source_window_finalizer import finalize_report_by_source
+from app.finalization_checkpoint import finalize_checkpointed
 from app.batch_prepare import prepare
 from app.job_ledger import load_ledger,save_ledger,record_seen,retryable_jobs,retry_metadata,_lookup
 from app.application_queue import build as build_application_queue
@@ -52,7 +53,16 @@ def _retry_items_from_ledger(ledger_path,hours=24,now=None,since=None):
  """Return resume retries, re-verifying legacy rows that lost safety evidence."""
  ledger_data=load_ledger(ledger_path)
  items=[];needs_reverify=[]
+ # Resume retries also need a budget. A huge legacy ledger must not spend
+ # hours re-verifying stale URLs before the cycle can publish its results.
+ try:
+  deadline=float(os.environ["JOB_CYCLE_DEADLINE_EPOCH"])
+ except (KeyError,ValueError,TypeError):
+  deadline=None
+ max_rechecks=max(1,int(os.environ.get("JOB_MAX_RESUME_RECHECKS","12"))) if deadline is not None else None
  for raw in retryable_jobs(ledger_data):
+  if deadline is not None and time.time()+900>=deadline:break
+  if max_rechecks is not None and len(items)+len(needs_reverify)>=max_rechecks:break
   elig=raw.get("eligibility")
   if not isinstance(elig,dict):continue
   proof=raw.get("freshness_proof") or {}
@@ -60,7 +70,17 @@ def _retry_items_from_ledger(ledger_path,hours=24,now=None,since=None):
   # A retry may bypass discovery, but it must never bypass the final posting
   # safety gates. New retry records preserve these fields; legacy records that
   # lost them are sent through the same finalizer used by fresh jobs.
+  current_proof=False
   if proof.get("posted_at") and proof.get("production_cutoff") and live.get("passed") is True:
+   try:
+    proof_cutoff=datetime.fromisoformat(str(proof["production_cutoff"]).replace("Z","+00:00")).astimezone(timezone.utc)
+    expected_cutoff=datetime.fromisoformat(str(since).replace("Z","+00:00")).astimezone(timezone.utc) if since else proof_cutoff
+    checked_at=datetime.fromisoformat(str(live.get("checked_at") or proof.get("checked_at")).replace("Z","+00:00")).astimezone(timezone.utc)
+    comparison_now=now.astimezone(timezone.utc) if now else datetime.now(timezone.utc)
+    current_proof=abs((proof_cutoff-expected_cutoff).total_seconds())<1 and 0<=(comparison_now-checked_at).total_seconds()<=10800
+   except (ValueError,TypeError,KeyError,AttributeError):
+    current_proof=False
+  if current_proof:
    items.append({"action":"FINAL_JD_VERIFIED","job":raw,"eligibility":elig})
   else:
    needs_reverify.append(raw)
@@ -182,10 +202,19 @@ def run_cycle(sources="data/job_sources.json",hours=24,ledger="generated/job_led
  # from job eligibility and only controls retries/repair scheduling.
  update_source_reliability(discovery.get("source_unit_status") or {},now=scan_now)
  update_source_repair_queue()
+ # Verification is intentionally chunked and checkpointed. The previous
+ # monolithic finalizer exhausted GitHub's 240-minute runner limit without
+ # reaching state publishing, so every subsequent slot re-scanned old jobs.
  if source_hours:
-  finalized=finalize_report_by_source(str(ROOT/eligible_rel),str(ROOT/finalized_rel),hours=hours,now=scan_now,source_hours=source_hours,since=since)
+  finalized=finalize_checkpointed(
+   str(ROOT/eligible_rel),str(ROOT/finalized_rel),finalize_report_by_source,
+   hours=hours,now=scan_now,source_hours=source_hours,since=since,
+   backlog_path=str(ROOT/"generated/finalization_backlog.json"))
  else:
-  finalized=finalize_report(str(ROOT/eligible_rel),str(ROOT/finalized_rel),hours=hours,now=scan_now,since=since)
+  finalized=finalize_checkpointed(
+   str(ROOT/eligible_rel),str(ROOT/finalized_rel),finalize_report,
+   hours=hours,now=scan_now,since=since,
+   backlog_path=str(ROOT/"generated/finalization_backlog.json"))
  _sync_finalized(finalized.get("jobs") or finalized.get("results") or [],ledger,stamp)
  retry_items=_retry_items_from_ledger(ledger,hours=hours,now=scan_now,since=since) if generate_resumes else []
  finalized_results=list(finalized.get("results") or finalized.get("jobs") or [])
@@ -218,6 +247,10 @@ def run_cycle(sources="data/job_sources.json",hours=24,ledger="generated/job_led
           "final_jd_verified":finalized.get("finalized",0),"held_or_rejected":finalized.get("held_or_rejected",0),
           "resume_generation_enabled":generate_resumes,"prepared":len(manifest),
           "deferred_resume_candidates":max(0,int(finalized.get("finalized") or 0)-len(manifest)),
+          "finalization_attempted":finalized.get("finalization_attempted"),
+          "finalization_deferred":finalized.get("finalization_deferred",0),
+          "finalization_errors":finalized.get("finalization_errors",[]),
+          "finalization_limited":finalized.get("finalization_limited",False),
           "manifest_ready_to_apply":manifest_ready_count,
           "ready_to_apply":queued_ready_count,
           "hold_ats_review":sum(x.get("next_action")=="HOLD_ATS_REVIEW" for x in manifest),

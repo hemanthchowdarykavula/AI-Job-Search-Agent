@@ -28,6 +28,25 @@ def slot_from_dispatch(dispatch_at):
     return None
 
 
+def is_first_dispatch_for_slot(dispatch_at, selected_slot, *, max_minutes=20):
+    """Only the first cron heartbeat of a slot should start real production.
+
+    Legacy Cloudflare Workers dispatch three times per slot (near +7/+22/+42
+    or +12/+37/+52 minutes). Later heartbeats must not create another cycle,
+    even when an earlier one was slow to start in the GitHub queue.
+    """
+    if not selected_slot:
+        return False
+    if dispatch_at.tzinfo is None or dispatch_at.utcoffset() is None:
+        raise ValueError("Dispatch time must contain a time zone.")
+    try:
+        slot = datetime.strptime(selected_slot, SLOT_FORMAT).replace(tzinfo=ET)
+    except (ValueError, TypeError):
+        return False
+    elapsed = dispatch_at.astimezone(timezone.utc) - slot.astimezone(timezone.utc)
+    return timedelta(0) <= elapsed < timedelta(minutes=max_minutes)
+
+
 def validate_accepted_slot(value, now):
     """Allow valid weekday slots to start late, including after Eastern midnight.
 
