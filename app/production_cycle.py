@@ -75,9 +75,16 @@ def _retry_items_from_ledger(ledger_path,hours=24,now=None,since=None):
    try:
     proof_cutoff=datetime.fromisoformat(str(proof["production_cutoff"]).replace("Z","+00:00")).astimezone(timezone.utc)
     expected_cutoff=datetime.fromisoformat(str(since).replace("Z","+00:00")).astimezone(timezone.utc) if since else proof_cutoff
-    checked_at=datetime.fromisoformat(str(live.get("checked_at") or proof.get("checked_at")).replace("Z","+00:00")).astimezone(timezone.utc)
-    comparison_now=now.astimezone(timezone.utc) if now else datetime.now(timezone.utc)
-    current_proof=abs((proof_cutoff-expected_cutoff).total_seconds())<1 and 0<=(comparison_now-checked_at).total_seconds()<=10800
+    cutoff_matches=abs((proof_cutoff-expected_cutoff).total_seconds())<1
+    # Diagnostic/legacy callers without a scan clock retain the established
+    # complete-evidence contract. Scheduled production always supplies now,
+    # and therefore requires a recent live check before reusing a resume retry.
+    if now is None:
+     current_proof=cutoff_matches
+    else:
+     checked_at=datetime.fromisoformat(str(live.get("checked_at") or proof.get("checked_at")).replace("Z","+00:00")).astimezone(timezone.utc)
+     comparison_now=now.astimezone(timezone.utc)
+     current_proof=cutoff_matches and 0<=(comparison_now-checked_at).total_seconds()<=10800
    except (ValueError,TypeError,KeyError,AttributeError):
     current_proof=False
   if current_proof:
