@@ -338,3 +338,36 @@ def test_junior_pipeline_preserves_actual_generator_error(monkeypatch, junior_wo
     assert result["next_action"]=="HOLD_RESUME_ERROR"
     assert "Resume API returned empty text" in result["ats_audit"]["error"]
     assert result["generation_attempts"]==2
+
+
+def test_junior_diagnostics_reports_actual_failures_and_dependencies(junior_workspace, monkeypatch):
+    junior.set_master_docx(master_docx())
+    row = junior.add_description(junior.JuniorDescription(description=JD))
+    with junior.LOCK:
+        state = junior._state()
+        state["jobs"][row["key"]]["status"] = "HOLD_RESUME_ERROR"
+        state["jobs"][row["key"]]["error"] = "PDF rendering failed: LibreOffice is missing"
+        junior._save(state)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("RESUME_LLM_API_KEY", raising=False)
+    monkeypatch.setattr(junior, "_find_office", lambda: None)
+    report = junior.diagnostics()
+    assert report["master_present"] is True
+    assert report["resume_api_key_present"] is False
+    assert report["pdf_renderer_available"] is False
+    assert report["error_count"] == 1
+    assert "LibreOffice is missing" in report["recent_failures"][0]["error"]
+    assert "Check generation status" in junior.PAGE
+
+
+def test_junior_restart_requeues_interrupted_jobs(junior_workspace, monkeypatch):
+    junior.set_master_docx(master_docx())
+    row = junior.add_description(junior.JuniorDescription(description=JD))
+    keys = []
+    monkeypatch.setattr(junior, "process_description", lambda k: keys.append(k))
+    class ImmediateThread:
+        def __init__(self, *, target, **kwargs): self.target = target
+        def start(self): self.target()
+    monkeypatch.setattr(junior.threading, "Thread", ImmediateThread)
+    junior.recover_interrupted()
+    assert row["key"] in keys

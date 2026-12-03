@@ -416,14 +416,46 @@ def process_description(key):
 
 @router.on_event("startup")
 def recover_interrupted():
-    for key, row in _state()["jobs"].items():
-        if row.get("status") in PROCESSING:
-            with LOCK:
-                state = _state()
-                if key in state["jobs"]:
-                    state["jobs"][key]["status"] = "HOLD_RESUME_ERROR"
-                    state["jobs"][key]["error"] = "Generation was interrupted by dashboard deployment; click Retry."
-                    _save(state)
+    """Match Paste Job Description: resume interrupted jobs after redeploy."""
+    keys = [key for key, row in _state()["jobs"].items()
+            if row.get("status") in PROCESSING]
+    if keys:
+        threading.Thread(
+            target=lambda: [process_description(key) for key in keys],
+            daemon=True,
+            name="junior-pasted-jd-recovery",
+        ).start()
+
+
+@router.get("/api/junior-jds/diagnostics")
+def diagnostics():
+    """Private, read-only diagnosis without leaking uploaded JD or API keys."""
+    jobs = list(_state()["jobs"].values())
+    failures = [
+        {
+            "key": row.get("key"),
+            "title": row.get("title"),
+            "status": row.get("status"),
+            "error": row.get("error"),
+            "generation_errors": row.get("generation_errors"),
+            "updated_at": row.get("updated_at"),
+            "quality_gates": (row.get("ats_audit") or {}).get("quality_gates"),
+        }
+        for row in sorted(jobs, key=lambda r: r.get("updated_at") or "", reverse=True)
+        if row.get("status") not in PROCESSING | {"RESUME_READY"}
+    ]
+    return {
+        "source": "private_saved_junior_base_resume",
+        "master_present": bool(_master_hash()),
+        "resume_api_key_present": bool(os.getenv("OPENAI_API_KEY") or os.getenv("RESUME_LLM_API_KEY")),
+        "pdf_renderer_available": bool(_find_office()),
+        "model_configured": bool(os.getenv("RESUME_LLM_MODEL")),
+        "recent_failures": failures[:10],
+        "job_count": len(jobs),
+        "ready": sum(r.get("status") == "RESUME_READY" for r in jobs),
+        "processing": sum(r.get("status") in PROCESSING for r in jobs),
+        "error_count": len(failures),
+    }
 
 
 @router.get("/api/junior-jds/profile")
@@ -555,6 +587,8 @@ PAGE = (
     .replace("but uses the same master-resume tailoring, audit, formatting, and DOCX/PDF validation pipeline as the other two paths.",
              "using the same JD processing, audit, formatting, DOCX/PDF validation and dashboard actions as Paste Job Description, with your saved junior resume as the base.")
     .replace("/api/pasted-jds", "/api/junior-jds")
+    .replace('<button id="refresh" type="button">Refresh</button>',
+             '<button id="refresh" type="button">Refresh</button><a class="btn" target="_blank" href="/api/junior-jds/diagnostics">Check generation status</a>')
     .replace("Saved descriptions & resumes", "Saved junior descriptions & resumes")
     .replace('placeholder="e.g. Data Engineer on GCP with GenAI"',
              'placeholder="e.g. Junior Data Engineer — SQL and Python"')
