@@ -26,6 +26,8 @@ from pydantic import BaseModel, Field
 from pypdf import PdfReader
 
 from app.junior_seed import seed_default_master
+from app import manual_job_links
+from app.pasted_job_descriptions import PAGE as SHARED_PASTED_JD_PAGE
 from app.pasted_job_descriptions import _authenticate
 from app.pdf_export import _find_office, _native_convert
 
@@ -305,6 +307,11 @@ def _make_resume(row, master_blob):
 
 
 def process_description(key):
+    """Exact pasted-JD orchestration, with only the candidate base switched.
+
+    Reuses manual_job_links.run_shared_resume_pipeline, including the shared
+    report/manifest, generation lock, result schema and artifact routing.
+    """
     with GENERATION_LOCK:
         with LOCK:
             state = _state()
@@ -316,15 +323,45 @@ def process_description(key):
             row.update({"status": "GENERATING_RESUME", "error": None, "updated_at": _now()})
             _save(state)
             _ensure_master()
-            master_blob = MASTER_PATH.read_bytes() if MASTER_PATH.exists() else b""
-            actual_sha = hashlib.sha256(master_blob).hexdigest() if master_blob else ""
+            actual_sha = _master_hash()
         try:
-            if not master_blob or actual_sha != row["master_sha256"]:
+            if not actual_sha or actual_sha != row["master_sha256"]:
                 raise RuntimeError("Junior master resume has changed. Submit the job description again with the current resume.")
-            docx, pdf, count, pages = _make_resume(row, master_blob)
-            row.update({"status": "RESUME_READY", "next_action": "READY_TO_REVIEW",
-                        "resume_path": docx, "pdf_path": pdf,
-                        "edit_count": count, "page_count": pages, "error": None})
+            raw = {
+                "external_id": key,
+                "company_key": row["company"],
+                "company": row["company"],
+                "title": row["title"],
+                "description": row["description"],
+                "url": row.get("url") or None,
+                "original_url": row.get("url") or None,
+                "description_complete": True,
+                "description_usable": True,
+                "tailoring_mode": "FULL_JD",
+                "force_jd_tailoring": True,
+                "source": "pasted_jd",
+                "application_route": "PASTED_JD",
+                "manual_filters_bypassed": True,
+                "posting_verified": False,
+                "resume_profile": "junior_data_engineer",
+                "master_sha256": actual_sha,
+            }
+            result = manual_job_links.run_shared_resume_pipeline(
+                raw, artifact_dir=ARTIFACT_DIR, work_dir=JUNIOR_DIR / "work"
+            )
+            ready = result.get("next_action") == "READY_TO_APPLY"
+            row.update({
+                "status": "RESUME_READY" if ready else result.get("next_action") or "HOLD_RESUME_ERROR",
+                "next_action": result.get("next_action"),
+                "resume_path": str(result.get("resume_path") or ""),
+                "pdf_path": str(result.get("pdf_path") or ""),
+                "ats_audit": result.get("ats_audit"),
+                "artifact_validation": result.get("artifact_validation"),
+                "resume_tailoring_policy": result.get("resume_tailoring_policy"),
+                "error": None if ready else (result.get("ats_audit") or {}).get("error")
+                         or (result.get("artifact_validation") or {}).get("reason")
+                         or "Resume did not pass its content and PDF validation gates.",
+            })
         except Exception as exc:
             row.update({"status": "HOLD_RESUME_ERROR", "next_action": "HOLD_RESUME_ERROR",
                         "error": str(exc)})
@@ -332,6 +369,10 @@ def process_description(key):
         with LOCK:
             state = _state()
             if key in state["jobs"]:
+                current = state["jobs"][key]
+                if current.get("application_status") == "SUBMITTED_CONFIRMED":
+                    row["application_status"] = "SUBMITTED_CONFIRMED"
+                    row["submitted_at"] = current.get("submitted_at")
                 state["jobs"][key] = row
                 _save(state)
         return _public(row)
@@ -375,7 +416,16 @@ async def upload_profile(req: Request):
 def list_jobs():
     rows = [_public(x) for x in _state()["jobs"].values()]
     rows.sort(key=lambda r: r.get("created_at", ""), reverse=True)
-    return {"jobs": rows}
+    return {
+        "jobs": rows,
+        "counts": {
+            "total": len(rows),
+            "ready": sum(r["status"] == "RESUME_READY" for r in rows),
+            "processing": sum(r["status"] in PROCESSING for r in rows),
+            "attention": sum(r["status"] not in PROCESSING | {"RESUME_READY"} for r in rows),
+            "applied": sum(r.get("application_status") == "SUBMITTED_CONFIRMED" for r in rows),
+        }
+    }
 
 
 @router.post("/api/junior-jds")
@@ -406,6 +456,25 @@ def retry(key: str, background: BackgroundTasks):
     return {"ok": True, "queued": True}
 
 
+@router.post("/api/junior-jds/{key}/confirm-submitted")
+def confirm_submitted(key: str):
+    with LOCK:
+        state = _state()
+        row = state["jobs"].get(key)
+        if row is None:
+            raise HTTPException(404, "Junior job description not found")
+        if row.get("status") != "RESUME_READY":
+            raise HTTPException(409, "Resume is not ready.")
+        if not row.get("url"):
+            raise HTTPException(409, "Application URL is required before marking applied.")
+        row["application_status"] = "SUBMITTED_CONFIRMED"
+        row["submitted_at"] = _now()
+        row["updated_at"] = _now()
+        state["jobs"][key] = row
+        _save(state)
+    return {"ok": True, "job": _public(row)}
+
+
 @router.delete("/api/junior-jds/{key}")
 def delete(key: str):
     with LOCK:
@@ -433,67 +502,27 @@ def download(key: str, kind: str):
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document"))
 
 
-PAGE = r'''<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Junior Data Engineer · Resume Tailoring</title>
-<style>
-:root{--bg:#07111f;--panel:#0b1726;--line:#21344a;--muted:#91a4bc;--text:#edf3fb}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);font:14px Segoe UI,Arial,sans-serif;color:var(--text)}
-.app{display:grid;grid-template-columns:220px minmax(0,1fr);min-height:100vh}
-aside{background:#0a1625;border-right:1px solid var(--line);padding:22px 14px}
-.brand{font-size:20px;font-weight:850;padding:0 8px 24px}
-nav{display:grid;gap:6px}nav a{color:#c7d2e2;text-decoration:none;padding:11px 12px;border-radius:8px;font-weight:650}
-nav a.active,nav a:hover{background:#173967;color:white}
-main{padding:26px clamp(16px,3vw,40px);width:100%;max-width:1120px;margin:auto}
-h1{font-size:27px;margin:0 0 10px}.muted{color:var(--muted);line-height:1.6}
-.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px;margin-top:20px}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-label{display:block;font-size:12px;font-weight:750;color:#c3d3e8;margin:8px 0}
-input,textarea{font:inherit;background:#071321;color:white;border:1px solid #2a4058;border-radius:8px;padding:11px 12px;width:100%}
-textarea{min-height:240px;resize:vertical}
-button,.btn{font:inherit;border:1px solid #30465f;background:#13253a;color:#dce7f5;padding:10px 12px;border-radius:7px;cursor:pointer;text-decoration:none;display:inline-block;margin:6px 5px 6px 0}
-button.primary{background:#2f73df;border-color:#4388f4;color:white;font-weight:750}
-.note{font-size:12px;color:#a9b8ca}.item{border-top:1px solid #21344a;padding:14px 0}
-.item strong{display:block;margin-bottom:6px}.ready{color:#66deb0}.warn{color:#f2ba7b}
-@media(max-width:820px){.app{display:block}aside{padding:12px}nav{display:flex;overflow-x:auto;white-space:nowrap}.grid{grid-template-columns:1fr}main{padding:18px}}
-</style></head><body><div class="app"><aside><div class="brand">💼 Auto Apply</div>
-<nav><a href="/">⌂ Job Discovery</a><a href="/manual-links">🔗 Manual Job Links</a>
-<a href="/pasted-jds">📝 Paste Job Description</a>
-<a class="active" href="/junior-data-engineer">🎓 Junior Data Engineer</a></nav></aside>
-<main><h1>Junior Data Engineer — Resume Tailoring</h1>
-<p class="muted">A separate fourth path for junior and entry-level roles. Your previously supplied Data Engineer PDF is already saved as the default junior base resume. Just paste each job description. We keep your actual employers, dates, education and technologies tied to your uploaded resume. Generated documents are drafts for your review; pasted jobs are not independently verified open positions.</p>
-<section class="panel"><h3>1. Paste Junior Data Engineer job description</h3>
-<form id="form"><div class="grid"><div><label for="title">Job title</label>
-<input id="title" maxlength="180" value="Junior Data Engineer"></div>
-<div><label for="company">Company (optional)</label>
-<input id="company" maxlength="180" placeholder="Employer name"></div></div>
-<label for="url">Application URL (optional)</label><input id="url" maxlength="2000" placeholder="https://...">
-<label for="description">Complete job description</label>
-<textarea id="description" minlength="60" maxlength="50000" required placeholder="Paste job responsibilities and requirements here..."></textarea>
-<button class="primary" id="generate" type="submit">Generate Junior Resume</button>
-<button id="refresh" type="button">Refresh</button><span class="note" id="message"></span></form></section>
-<section class="panel"><h3>2. Junior resumes</h3><div id="jobs" class="note">Loading…</div></section>
-</main></div><script>
-const $=id=>document.getElementById(id);
-const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function refresh(){try{let r=await fetch('/api/junior-jds',{cache:'no-store'});if(!r.ok)throw Error('Unable to load junior resumes');
-let d=await r.json();$('jobs').innerHTML=(d.jobs||[]).map(x=>'<div class="item"><strong>'+esc(x.title)+'</strong>'+
-'<div class="note">'+esc(x.company)+' · '+esc(x.status)+'</div>'+
-(x.error?'<p class="warn">'+esc(x.error)+'</p>':'')+
-(x.resume_url?'<a class="btn" target="_blank" href="'+esc(x.resume_url)+'">View PDF</a>':'')+
-(x.docx_url?'<a class="btn" href="'+esc(x.docx_url)+'">Download Word</a>':'')+
-(x.status==='HOLD_RESUME_ERROR'?'<button data-retry="'+esc(x.key)+'">Retry</button>':'')+
-'<button data-delete="'+esc(x.key)+'">Delete</button></div>').join('')||'No junior descriptions added yet.';
-}catch(e){$('message').textContent=e.message}}
-$('form').onsubmit=async e=>{e.preventDefault();$('generate').disabled=true;try{let r=await fetch('/api/junior-jds',{method:'POST',headers:{'Content-Type':'application/json'},
-body:JSON.stringify({description:$('description').value,title:$('title').value,company:$('company').value,url:$('url').value})});
-let d=await r.json();if(!r.ok)throw Error(d.detail||'Could not start generation');
-$('description').value='';$('message').textContent='Junior resume queued. Refresh to see results.';await refresh()}catch(e){$('message').textContent=e.message}finally{$('generate').disabled=false}};
-$('jobs').onclick=async e=>{let b=e.target.closest('button');if(!b)return;let key=b.dataset.retry||b.dataset.delete;let action=b.dataset.retry?'retry':'delete';if(action==='delete'&&!confirm('Delete this junior resume draft?'))return;
-b.disabled=true;try{let r=await fetch('/api/junior-jds/'+encodeURIComponent(key)+(action==='retry'?'/retry':''),{method:action==='retry'?'POST':'DELETE'});
-if(!r.ok)throw Error('Action failed');await refresh()}catch(e){alert(e.message);b.disabled=false}};
-$('refresh').onclick=refresh;refresh();setInterval(refresh,12000);
-</script></body></html>'''
+# Reuse the EXACT pasted-JD UI workflow, changing only its destination,
+# labels and explanatory text for the junior base-resume profile.
+PAGE = (
+    SHARED_PASTED_JD_PAGE
+    .replace("<title>Paste Job Description · Auto Apply</title>",
+             "<title>Junior Data Engineer · Auto Apply</title>")
+    .replace('<a class="active" href="/pasted-jds">📝 Paste Job Description</a>',
+             '<a href="/pasted-jds">📝 Paste Job Description</a>')
+    .replace('<a href="/junior-data-engineer">🎓 Junior Data Engineer</a>',
+             '<a class="active" href="/junior-data-engineer">🎓 Junior Data Engineer</a>')
+    .replace("<main><h1>Paste Job Description</h1>",
+             "<main><h1>Junior Data Engineer — Paste Job Description</h1>")
+    .replace("Paste any complete job description. This path bypasses job discovery and web extraction,",
+             "Paste a junior data engineering job description. This path bypasses job discovery and web extraction,")
+    .replace("but uses the same master-resume tailoring, audit, formatting, and DOCX/PDF validation pipeline as the other two paths.",
+             "using the same JD processing, audit, formatting, DOCX/PDF validation and dashboard actions as Paste Job Description, with your saved junior resume as the base.")
+    .replace("/api/pasted-jds", "/api/junior-jds")
+    .replace("Saved descriptions & resumes", "Saved junior descriptions & resumes")
+    .replace('placeholder="e.g. Data Engineer on GCP with GenAI"',
+             'placeholder="e.g. Junior Data Engineer — SQL and Python"')
+)
 
 
 @router.get("/junior-data-engineer", response_class=HTMLResponse)

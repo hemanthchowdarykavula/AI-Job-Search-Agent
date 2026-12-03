@@ -656,7 +656,14 @@ def run_shared_resume_pipeline(
             batch_prepare.FINAL_RESUME_DIR = str(artifact_dir / safe / attempt)
             # Resume content selection, LLM prompting, retries, ATS audit, formatting,
             # and artifact validation are owned by the exact production path.
-            rows = batch_prepare.prepare(str(report), str(manifest), external_id=key, limit=1)
+            if raw.get("resume_profile") == "junior_data_engineer":
+                # The junior path enters this identical shared workflow with its
+                # own uploaded-PDF master, rather than inheriting senior-only
+                # Fidelity/Cigna/Target bullet and template constraints.
+                from app.junior_shared_pipeline import prepare as prepare_junior
+                rows = prepare_junior(str(report), str(manifest), external_id=key, limit=1)
+            else:
+                rows = batch_prepare.prepare(str(report), str(manifest), external_id=key, limit=1)
         finally:
             batch_prepare.DRAFT_RESUME_DIR, batch_prepare.FINAL_RESUME_DIR = old_draft, old_final
     if not rows:

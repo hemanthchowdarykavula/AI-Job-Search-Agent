@@ -115,7 +115,9 @@ def test_generation_changes_only_allowed_paragraphs(junior_workspace, monkeypatc
     monkeypatch.setattr(junior, "PdfReader", lambda _: PdfStub())
     done = junior.process_description(submitted["key"])
     assert done["status"] == "RESUME_READY"
-    assert done["next_action"] == "READY_TO_REVIEW"
+    assert done["next_action"] == "READY_TO_APPLY"
+    assert done["ats_audit"]["target"] == 95
+    assert done["ats_audit"]["quality_heuristics_are_advisory"] is True
     assert done["resume_url"] and done["docx_url"]
     rendered = Document(junior._state()["jobs"][submitted["key"]]["resume_path"])
     after = [p.text for p in rendered.paragraphs]
@@ -168,3 +170,72 @@ def test_saved_pdf_seed_requires_no_repeat_upload(junior_workspace, monkeypatch)
     row = junior.add_description(junior.JuniorDescription(description=JD))
     assert row["key"].startswith("junior-jd-")
     assert row["master_sha256"] == profile["sha256"]
+
+
+def test_junior_route_uses_same_pasted_jd_pipeline_without_senior_master(junior_workspace, monkeypatch):
+    junior.set_master_docx(master_docx())
+    row = junior.add_description(junior.JuniorDescription(description=JD, company="Example", url="https://example.org/jobs/123"))
+    called = []
+    target = junior.ARTIFACT_DIR / row["key"] / "r1"
+    target.mkdir(parents=True)
+    docx = target / "junior.docx"
+    pdf = target / "junior.pdf"
+    docx.write_bytes(master_docx())
+    pdf.write_bytes(b"%PDF\n" + b"content" * 50)
+
+    def fake_shared(raw, *, artifact_dir, work_dir):
+        called.append((raw, artifact_dir, work_dir))
+        return {"next_action": "READY_TO_APPLY", "resume_path": str(docx),
+                "pdf_path": str(pdf), "ats_audit": {
+                    "passed": True, "strict_audit_passed": False,
+                    "internal_ats_score": 87, "target": 95,
+                    "unsupported_jd_requirements": ["Some unsupported requirement"],
+                }, "artifact_validation": {"passed": True, "page_count": 2},
+                "resume_tailoring_policy": {"mode": "FULL_JD"}}
+
+    monkeypatch.setattr(junior.manual_job_links, "run_shared_resume_pipeline", fake_shared)
+    saved = junior.process_description(row["key"])
+    assert saved["status"] == "RESUME_READY"
+    assert saved["ats_audit"]["internal_ats_score"] == 87
+    assert saved["ats_audit"]["target"] == 95
+    assert saved["docx_url"] and saved["resume_url"]
+    assert len(called) == 1
+    raw, artifact_dir, work_dir = called[0]
+    assert raw["resume_profile"] == "junior_data_engineer"
+    assert raw["posting_verified"] is False
+    assert raw["application_route"] == "PASTED_JD"
+    assert artifact_dir == junior.ARTIFACT_DIR
+    assert work_dir == junior.JUNIOR_DIR / "work"
+    assert junior.confirm_submitted(row["key"])["job"]["application_status"] == "SUBMITTED_CONFIRMED"
+
+
+def test_junior_ui_reuses_complete_pasted_jd_ui():
+    from app.pasted_job_descriptions import PAGE as senior_page
+    assert '<select id="statusFilter"' in senior_page
+    assert '<select id="statusFilter"' in junior.PAGE
+    assert 'id="dateFilter"' in junior.PAGE
+    assert "Mark Applied" in junior.PAGE
+    assert "Download Word" in junior.PAGE
+    assert "View PDF" in junior.PAGE
+    assert "/api/junior-jds" in junior.PAGE
+    assert "/api/pasted-jds" not in junior.PAGE
+    assert "Junior Data Engineer — Paste Job Description" in junior.PAGE
+
+
+def test_junior_audit_discloses_unsupported_jd_requirements(junior_workspace):
+    from app.junior_resume_audit import audit_junior_resume
+    junior.set_master_docx(master_docx())
+    r = audit_junior_resume(
+        {"title": "Junior Data Engineer", "description": (
+            "Must have SQL, PySpark, Snowflake, Kubernetes and Google Cloud experience "
+            "developing data workflows and cloud systems for analytics teams."
+        )},
+        junior.MASTER_PATH, junior.MASTER_PATH, pdf_page_count=2,
+    )
+    assert r["target"] == 95
+    assert r["quality_gates"]["structure"] is True
+    assert r["strict_audit_passed"] is False
+    assert r["internal_ats_score"] < 95 or r["unsupported_jd_requirements"]
+    assert "source_supported_requirements" in r
+    assert "unsupported_jd_requirements" in r
+    assert r["note"].startswith("Internal ATS estimate")
