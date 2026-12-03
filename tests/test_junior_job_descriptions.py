@@ -508,7 +508,7 @@ def test_junior_shared_word_format_and_company_filename(junior_workspace, monkey
     assert any("\t" in p.text for p in doc.paragraphs if p.text.startswith("Fidelity Investments"))
     submitted=junior.add_description(junior.JuniorDescription(
         company="Example Company", title="Junior Data Engineer", description=JD))
-    monkeypatch.setattr(junior, "_openai_edits", lambda *a: [{"index": 3,
+    monkeypatch.setattr(junior, "_openai_edits", lambda *a: [{"index": 4,
                           "text": "Data Engineer with hands-on experience developing Python SQL and PySpark pipelines for reliable reporting."}])
     monkeypatch.setattr(junior, "_find_office", lambda: "/mock/soffice")
     monkeypatch.setattr(junior, "_native_convert", lambda docx, pdf: (Path(pdf).write_bytes(b"%PDF"+"test".encode()*100) and True, "ok"))
