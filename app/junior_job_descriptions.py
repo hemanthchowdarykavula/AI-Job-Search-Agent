@@ -195,51 +195,86 @@ def _editable_paragraphs(document):
 
 
 def _openai_edits(jd, original, chosen):
+    """Use the same structured Responses API settings as production tailoring.
+
+    Earlier junior requests omitted JSON-mode and configured reasoning /
+    service-tier settings. Some production models consequently returned
+    unusable free-form text or exhausted the small hard-coded token budget.
+    """
+    from app.llm_resume_writer import (
+        _extract_output_text, DEFAULT_MODEL, DEFAULT_MAX_OUTPUT_TOKENS,
+    )
     key = os.getenv("OPENAI_API_KEY") or os.getenv("RESUME_LLM_API_KEY")
     if not key:
         raise RuntimeError("Resume generation API is not configured.")
-    model = os.getenv("RESUME_LLM_MODEL") or "gpt-6"
+    model = os.getenv("RESUME_LLM_MODEL", DEFAULT_MODEL)
+    endpoint = os.getenv("RESUME_LLM_ENDPOINT", "https://api.openai.com/v1/responses")
     source_text = "\n".join(f"{i}: {text}" for i, text in enumerate(original) if text)
     allowed = [{"index": i, "text": text} for i, text in chosen]
-    system = (
-        "You are editing a junior data engineer resume to match a supplied JD. "
-        "STRICT FACTUAL EVIDENCE: use ONLY the uploaded source resume. Do not invent "
-        "employers, job titles, dates, projects, degrees, tools, cloud services, "
-        "responsibilities, seniority, years, numbers, or impact. JD keywords may "
-        "appear ONLY when already supported by the source resume. Preserve the "
-        "actual meaning and keep equivalent length and bullet count. "
-        "Return only JSON: {\"edits\":[{\"index\":0,\"text\":\"...\"}]}. "
-        "Use only listed editable paragraph indices. Skip changes you cannot "
-        "justify from the source. No markdown."
+    instruction = (
+        "Tailor this saved Junior Data Engineer resume to the supplied JD. "
+        "The actual uploaded resume is the factual authority: never invent "
+        "employers, dates, degree, projects, tools, responsibilities, numerical "
+        "outcomes, years of experience, or certifications. Match material JD "
+        "requirements only when substantiated in the source. Keep all employer "
+        "names, chronology, projects, education, headings and paragraph counts. "
+        "Return ONLY a JSON object with an 'edits' array, each item containing "
+        "an integer editable paragraph index and its rewritten string. "
+        "Retain truthful experience, concise bullets and the source format."
     )
-    message = json.dumps({"target_job": jd, "source_resume_paragraphs": source_text,
-                          "editable_paragraphs": allowed}, ensure_ascii=False)
-    endpoint = os.getenv("RESUME_LLM_ENDPOINT", "https://api.openai.com/v1/responses")
-    body = json.dumps({"model": model, "input": [
-        {"role": "system", "content": system},
-        {"role": "user", "content": message}], "max_output_tokens": 6500}).encode("utf-8")
-    req = request.Request(endpoint, data=body, headers={
-        "Authorization": "Bearer " + key, "Content-Type": "application/json",
-        "User-Agent": "ai-job-search-junior-resume"}, method="POST")
-    with request.urlopen(req, timeout=150) as response:
-        payload = json.load(response)
-    text = payload.get("output_text") or ""
-    if not text:
-        text = "".join(
-            entry.get("text", "")
-            for block in payload.get("output", [])
-            for entry in block.get("content", [])
-            if entry.get("type") == "output_text"
-        )
-    text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    prompt = {
+        "task": instruction,
+        "target_job": jd,
+        "source_resume_paragraphs": source_text,
+        "editable_paragraphs": allowed,
+        "previously_uploaded_base": True,
+    }
+    # Mirror the shared pipeline's body format and model settings rather than
+    # using a second, incompatible ad-hoc Responses API implementation.
+    from app import llm_resume_writer as writer
+    from urllib import error as http_error
+    preferred_tier = os.getenv("RESUME_LLM_SERVICE_TIER", writer.DEFAULT_SERVICE_TIER)
+    tiers = [preferred_tier] + (["default"] if preferred_tier == "flex" else [])
+    response_payload = None
+    for pos, tier in enumerate(tiers):
+        body = json.dumps({
+            "model": model,
+            "instructions": instruction,
+            "input": "Return one valid JSON object only.\\n" + json.dumps(prompt, ensure_ascii=False),
+            "reasoning": {"effort": os.getenv("RESUME_LLM_REASONING_EFFORT", writer.DEFAULT_REASONING_EFFORT)},
+            "service_tier": tier,
+            "max_output_tokens": int(os.getenv("RESUME_LLM_MAX_OUTPUT_TOKENS", str(DEFAULT_MAX_OUTPUT_TOKENS))),
+            "text": {"format": {"type": "json_object"}},
+        }, ensure_ascii=False).encode("utf-8")
+        req = request.Request(endpoint, data=body, headers={
+            "Authorization": "Bearer " + key,
+            "Content-Type": "application/json",
+        }, method="POST")
+        try:
+            with request.urlopen(req, timeout=180) as response:
+                response_payload = json.loads(response.read().decode("utf-8"))
+            break
+        except http_error.HTTPError as exc:
+            details = exc.read().decode("utf-8", errors="replace")
+            if pos == 0 and writer._flex_unavailable(exc.code, details, tier) and len(tiers) > 1:
+                continue
+            raise RuntimeError(f"Resume API HTTP {exc.code}: {details[:500]}") from exc
+        except http_error.URLError as exc:
+            raise RuntimeError(f"Resume API connection error: {exc.reason}") from exc
+    if not response_payload:
+        raise RuntimeError("Resume API did not return a response.")
+    answer = (_extract_output_text(response_payload) or "").strip()
+    if not answer:
+        raise RuntimeError("Resume API returned empty text. Check model output-token budget and reasoning settings.")
+    answer = answer.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
     try:
-        data = json.loads(text)
-        if not isinstance(data["edits"], list):
-            raise ValueError("Invalid edit list")
-    except (ValueError, KeyError, TypeError) as exc:
-        raise RuntimeError("AI did not return a usable structured resume draft.") from exc
-    return data["edits"]
-
+        structured = json.loads(answer)
+        edits = structured.get("edits")
+        if not isinstance(edits, list):
+            raise ValueError("Missing edits array")
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise RuntimeError("Resume API did not return the required structured edits.") from exc
+    return edits
 
 def _replace_preserving_paragraph_style(p, new):
     """Keep the paragraph formatting, indentation, bullet numbering and first

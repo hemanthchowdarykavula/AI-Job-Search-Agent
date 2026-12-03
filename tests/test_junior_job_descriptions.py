@@ -280,3 +280,61 @@ def test_real_shared_wrapper_selects_junior_pipeline(junior_workspace, monkeypat
     assert len(called) == 1 and called[0][0] == row["key"]
     assert Path(result["resume_path"]).is_file()
     assert Path(result["pdf_path"]).is_file()
+
+
+def test_junior_api_uses_production_json_mode_and_reasons(monkeypatch):
+    import json
+    from app import junior_job_descriptions as junior
+    request_bodies = []
+    class FakeResponse:
+        def __enter__(self): return self
+        def __exit__(self,*args): return False
+        def read(self):
+            return json.dumps({"output": [{"type": "message", "content": [
+                {"type": "output_text", "text": json.dumps({"edits": [
+                    {"index": 3, "text": "Built reliable SQL pipelines."}
+                ]})}
+            ]}]}).encode("utf-8")
+    def fake_urlopen(req, timeout=None):
+        request_bodies.append(json.loads(req.data.decode("utf-8")))
+        return FakeResponse()
+    monkeypatch.setenv("OPENAI_API_KEY", "local_test_placeholder_not_a_real_key")
+    monkeypatch.setenv("RESUME_LLM_MODEL", "gpt-6")
+    monkeypatch.setenv("RESUME_LLM_REASONING_EFFORT", "medium")
+    monkeypatch.setenv("RESUME_LLM_SERVICE_TIER", "default")
+    monkeypatch.setattr(junior.request, "urlopen", fake_urlopen)
+    edits = junior._openai_edits(
+        {"title": "Junior Data Engineer", "description": JD},
+        ["Name", "email", "PROFESSIONAL SUMMARY", "Built SQL pipelines."],
+        [(3, "Built SQL pipelines.")]
+    )
+    assert edits[0]["index"] == 3
+    assert request_bodies[0]["text"]["format"]["type"] == "json_object"
+    assert request_bodies[0]["reasoning"]["effort"] == "medium"
+    assert request_bodies[0]["service_tier"] == "default"
+    assert "source_resume_paragraphs" in request_bodies[0]["input"]
+
+
+def test_junior_pipeline_preserves_actual_generator_error(monkeypatch, junior_workspace):
+    from app import junior_shared_pipeline
+    from app import junior_job_descriptions as junior
+    import json
+    junior.set_master_docx(master_docx())
+    queued=junior.add_description(junior.JuniorDescription(description=JD))
+    def broken(*args, **kwargs):
+        raise RuntimeError("Resume API returned empty text")
+    monkeypatch.setattr(junior,"_make_resume",broken)
+    key=queued["key"]
+    report=junior_workspace/"r.json"
+    report.write_text(json.dumps({"results":[{
+        "action":"FINAL_JD_VERIFIED",
+        "job":{"external_id":key,"company":queued["company"],
+            "title":queued["title"],"description":JD,
+            "resume_profile":"junior_data_engineer",
+            "master_sha256":queued["master_sha256"]},
+        "eligibility":{"eligible":True}
+    }]}),encoding="utf-8")
+    result=junior_shared_pipeline.prepare(str(report),str(junior_workspace/"manifest.json"))[0]
+    assert result["next_action"]=="HOLD_RESUME_ERROR"
+    assert "Resume API returned empty text" in result["ats_audit"]["error"]
+    assert result["generation_attempts"]==2

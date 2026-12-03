@@ -77,7 +77,14 @@ def prepare(report_path, output_path="generated/application_manifest.json",
                 term in str(exc).lower() for term in
                 ("timeout", "429", "rate limit", "503", "temporarily unavailable")
             ) else "HOLD_RESUME_ERROR"
-            audit = audit or {"passed": False, "error": str(exc), "internal_ats_score": None, "target": 95}
+            # Do not hide the real error behind a generic HOLD. Users need
+            # to distinguish API, PDF-rendering and template failures.
+            audit = dict(audit or {})
+            audit.update({
+                "passed": False, "error": str(exc),
+                "internal_ats_score": audit.get("internal_ats_score"),
+                "target": 95,
+            })
             resume_path = pdf_path = None
 
         record = {
