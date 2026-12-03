@@ -488,8 +488,20 @@ def test_junior_shared_word_format_and_company_filename(junior_workspace, monkey
     junior.MASTER_PATH.write_bytes(docx_bytes)
     doc=Document(junior.MASTER_PATH)
     assert doc.core_properties.keywords==STYLE_MARKER
-    assert doc.paragraphs[0].alignment==WD_ALIGN_PARAGRAPH.LEFT
-    assert doc.paragraphs[0].runs[0].font.size.pt==18
+    assert doc.paragraphs[0].alignment==WD_ALIGN_PARAGRAPH.CENTER
+    assert doc.paragraphs[1].alignment==WD_ALIGN_PARAGRAPH.CENTER
+    assert doc.paragraphs[2].alignment==WD_ALIGN_PARAGRAPH.CENTER
+    assert doc.paragraphs[0].runs[0].font.size.pt==15.4
+    assert sum(p.text.startswith("Environment:") for p in doc.paragraphs)==3
+    assert any(p._p.xpath("./w:pPr/w:pBdr/w:bottom") for p in doc.paragraphs
+               if p.text=="PROFESSIONAL EXPERIENCE")
+    # The reference PDF is layout-only: no senior Cigna/Target experience.
+    all_text="\\n".join(p.text for p in doc.paragraphs)
+    assert "Fidelity Investments" in all_text
+    assert "Mastercard" in all_text
+    assert "Arshil Digital" in all_text
+    assert "Cigna Healthcare" not in all_text
+    assert "Target Corporation" not in all_text
     assert validate_junior_format(junior.MASTER_PATH)["passed"]
     assert any(r.bold and r.text == "Python" for p in doc.paragraphs for r in p.runs)
     assert any("\t" in p.text for p in doc.paragraphs if p.text.startswith("Fidelity Investments"))
@@ -532,3 +544,48 @@ def test_ready_old_format_is_queued_for_reformatting_not_lost(junior_workspace):
     assert result["queued"] is True
     assert junior._state()["jobs"][submitted["key"]]["status"]=="QUEUED"
     assert junior._state()["jobs"][submitted["key"]]["master_sha256"]==submitted["master_sha256"]
+
+
+def test_v2_junior_generated_style_is_migrated_without_losing_saved_jd(junior_workspace, monkeypatch):
+    from app.junior_seed import from_pdf_text
+    from app.junior_format import STYLE_MARKER
+    import hashlib
+    source=(
+        "Hemanth Chowdary Kavula\\nData Engineer\\n"
+        "PROFESSIONAL SUMMARY\\nData Engineer with Python and SQL pipelines.\\n"
+        "TECHNICAL SKILLS\\nProgramming Languages: Python, SQL\\n"
+        "PROFESSIONAL EXPERIENCE\\n"
+        "Fidelity Investments | NJ        Jan 2026 – Present\\nData Engineer\\n"
+        "• Built SQL data reports.\\n"
+        "Mastercard | CA        May 2025 – Sep 2025\\nData Engineer Intern\\n"
+        "• Developed Python processing scripts.\\n"
+        "Arshil Digital Private Limited | India        April 2023 – Nov 2023\\n"
+        "Junior Developer Intern\\n• Wrote SQL queries.\\n"
+        "PROJECTS\\nPizza Sales Analysis | GitHub\\n"
+        "• Used SQL to analyze orders.\\nTechnologies: SQL\\n"
+        "EDUCATION\\nMaster of Science in Computer Science\\nRowan University\\n"
+    )
+    monkeypatch.setenv("JUNIOR_BASE_RESUME_TEXT",source)
+    old=Document()
+    old.add_paragraph("Hemanth Chowdary Kavula")
+    old.add_paragraph("Data Engineer")
+    old.add_paragraph("PROFESSIONAL SUMMARY")
+    old.add_paragraph("Data Engineer with Python and SQL pipelines.")
+    old.core_properties.keywords="junior_shared_word_format_v2"
+    junior.MASTER_PATH.parent.mkdir(parents=True,exist_ok=True)
+    old.save(junior.MASTER_PATH)
+    old_sha=hashlib.sha256(junior.MASTER_PATH.read_bytes()).hexdigest()
+    row={
+        "key":"junior-jd-123", "company":"Existing Employer",
+        "title":"Junior Data Engineer", "description":JD,
+        "master_sha256":old_sha, "status":"HOLD_RESUME_ERROR",
+        "application_status":"NOT_STARTED", "created_at":"2026-12-03T10:00:00Z",
+        "updated_at":"2026-12-03T10:00:00Z",
+    }
+    junior._save({"jobs":{row["key"]:row},"version":1})
+    junior._ensure_master()
+    state=junior._state()["jobs"][row["key"]]
+    assert state["description"]==JD
+    assert state["master_sha256"]==junior._master_hash()
+    assert state["base_resume_parser_repaired"]
+    assert Document(junior.MASTER_PATH).core_properties.keywords==STYLE_MARKER

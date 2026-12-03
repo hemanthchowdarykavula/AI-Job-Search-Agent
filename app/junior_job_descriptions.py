@@ -98,24 +98,54 @@ def _is_corrupted_pdf_reconstruction(path: Path) -> bool:
             and "Hemanth" in doc.paragraphs[0].text
             and doc.core_properties.keywords != STYLE_MARKER
         )
-        return incorrect_bullet or incorrect_project or legacy_header
+        # Previous junior PDF-derived Word versions must be rebuilt with the
+        # newly supplied visual reference. User-authored DOCX files are not.
+        generated_old_style = (
+            (doc.core_properties.keywords or "").startswith("junior_")
+            and doc.core_properties.keywords != STYLE_MARKER
+        )
+        return incorrect_bullet or incorrect_project or legacy_header or generated_old_style
     except (OSError, ValueError):
         return False
 
 
 def _ensure_master():
-    # Keep a valid junior DOCX untouched; repair only the known corrupted
-    # PDF-derived baseline that incorrectly merged company/project headings.
+    # Rebuild only automatically generated old junior layouts from the user's
+    # private junior PDF text, NEVER using the senior resume as content.
     with LOCK:
         if MASTER_PATH.is_file() and not _is_corrupted_pdf_reconstruction(MASTER_PATH):
             return
         seeded = seed_default_master()
-        if seeded:
-            if MASTER_PATH.is_file():
-                backup = JUNIOR_DIR / "master_before_pdf_parser_repair.docx"
-                if not backup.is_file():
-                    _atomic_write(backup, MASTER_PATH.read_bytes())
-            _atomic_write(MASTER_PATH, seeded)
+        if not seeded:
+            return
+        previous = MASTER_PATH.read_bytes() if MASTER_PATH.is_file() else None
+        previous_generated = False
+        if previous:
+            try:
+                old_doc = Document(io.BytesIO(previous))
+                previous_generated = (old_doc.core_properties.keywords or "").startswith("junior_")
+            except (OSError, ValueError):
+                pass
+            backup = JUNIOR_DIR / "master_before_pdf_parser_repair.docx"
+            if not backup.is_file():
+                _atomic_write(backup, previous)
+        _atomic_write(MASTER_PATH, seeded)
+        # Existing JDs still reference the prior generated DOCX hash. Migrate
+        # ONLY a known generated junior version, preserving user input and
+        # application history so they may simply click Retry.
+        if previous and previous_generated:
+            old_sha = hashlib.sha256(previous).hexdigest()
+            new_sha = hashlib.sha256(seeded).hexdigest()
+            if old_sha != new_sha:
+                state = _state()
+                changed = False
+                for row in state["jobs"].values():
+                    if row.get("master_sha256") == old_sha:
+                        row["master_sha256"] = new_sha
+                        row["base_resume_parser_repaired"] = True
+                        changed = True
+                if changed:
+                    _save(state)
 
 
 def _master_hash():
@@ -448,6 +478,9 @@ def process_description(key):
             _save(state)
             _ensure_master()
             actual_sha = _master_hash()
+            saved_row = _state()["jobs"].get(key) or {}
+            if saved_row.get("master_sha256") == actual_sha and saved_row.get("base_resume_parser_repaired"):
+                row["master_sha256"] = actual_sha
         try:
             if not actual_sha:
                 raise RuntimeError("Junior base resume could not be reconstructed from the saved source.")
