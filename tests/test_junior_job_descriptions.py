@@ -729,3 +729,71 @@ def test_optimizer_discloses_unachievable_95_and_stops(junior_workspace, monkeyp
     assert result["ats_audit"]["target_reached"] is False
     assert "RBAC" in result["ats_audit"]["remaining_gaps"]
     assert "95 not achieved" in result["ats_audit"]["actionable_guidance"]
+
+
+def test_evidence_matrix_requires_real_project_or_employer_bullets(tmp_path):
+    from docx import Document
+    from app.junior_evidence_matrix import evidence_matrix
+    source=Document()
+    for row in [
+        "Junior Candidate", "Data Engineer", "PROFESSIONAL SUMMARY",
+        "Python, SQL, REST APIs, RBAC, Kubernetes, SQLDBM",
+        "TECHNICAL SKILLS", "Cloud: AWS Glue, Snowflake, Airflow, Docker, Terraform",
+        "PROFESSIONAL EXPERIENCE",
+        "Employer One | NJ  Jan 2026 – Present",
+        "Data Engineer",
+        "Built AWS Glue ETL pipelines using Python and SQL for finance reporting.",
+        "Developed SQL transformations in Snowflake for reporting.",
+        "Monitored pipeline failures and investigated execution logs.",
+        "PROJECTS",
+        "Analytics project",
+        "Designed a MySQL star schema with fact and dimension tables.",
+        "EDUCATION", "Master of Science in Computer Science",
+    ]:
+        source.add_paragraph(row)
+    src=tmp_path/"source.docx"
+    source.save(src)
+    output=Document(src)
+    # Only a skill-list edit: should NOT count as hands-on proof.
+    output.paragraphs[5].text = "Cloud: AWS Glue, Snowflake, Airflow, Docker, Terraform, REST API, RBAC"
+    out=tmp_path/"output.docx"
+    output.save(out)
+    jd=("Design cloud ETL data pipelines, develop SQL transformations and "
+        "dimensional models, use CI/CD deployment automation and REST APIs, "
+        "RBAC access governance, monitoring, Docker and workflow orchestration.")
+    matrix=evidence_matrix(jd,src,out)
+    result={item["requirement"]:item for item in matrix["requirements"]}
+    assert result["cloud_etl"]["source_status"]=="demonstrated"
+    assert result["sql_transformations"]["source_status"]=="demonstrated"
+    assert result["warehouse"]["source_status"]=="demonstrated" if "warehouse" in result else True
+    assert result["dimensional_modeling"]["source_status"]=="demonstrated"
+    assert result["monitoring_incidents"]["source_status"]=="demonstrated"
+    assert result["deployment_automation"]["source_status"]!="demonstrated"
+    assert result["rest_integrations"]["source_status"]!="demonstrated"
+    assert result["data_security_access"]["source_status"]!="demonstrated"
+    assert result["serverless_containers"]["source_status"]!="demonstrated"
+    assert "rest_integrations" in matrix["experience_not_demonstrated_in_base"]
+
+
+def test_evidence_matrix_reports_only_real_underemphasis(tmp_path):
+    from docx import Document
+    from app.junior_evidence_matrix import evidence_matrix
+    source=Document()
+    for row in [
+        "Candidate", "Data Engineer", "TECHNICAL SKILLS",
+        "Python, SQL, ETL", "PROFESSIONAL EXPERIENCE",
+        "Employer One | NJ  Jan 2026 – Present", "Data Engineer",
+        "Built cloud ETL pipelines using Python.",
+        "Developed SQL queries for data transformations and aggregation.",
+        "EDUCATION", "Master of Science",
+    ]:
+        source.add_paragraph(row)
+    src=tmp_path/"source.docx"
+    source.save(src)
+    result=Document(src)
+    result.paragraphs[7].text="Worked on data reports."
+    out=tmp_path/"output.docx"
+    result.save(out)
+    matrix=evidence_matrix("Python cloud pipeline development and SQL transformations",src,out)
+    assert "sql_transformations" in matrix["supported_experience_underemphasized"]
+    assert "cloud_etl" not in matrix["supported_experience_underemphasized"]

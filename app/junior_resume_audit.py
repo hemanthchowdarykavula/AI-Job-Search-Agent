@@ -12,7 +12,8 @@ from types import SimpleNamespace
 
 from docx import Document
 
-from app.jd_coverage_plan import build_coverage_plan
+from app.jd_coverage_plan import build_coverage_plan, _aliases
+from app.junior_evidence_matrix import evidence_matrix
 
 HEADINGS = ("PROFESSIONAL SUMMARY", "TECHNICAL SKILLS", "PROFESSIONAL EXPERIENCE", "EDUCATION")
 METRIC_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:%|million|billion|[km]|years?|months?|TB|GB|records?|rows?|pipelines?)\b", re.I)
@@ -23,7 +24,14 @@ def _text(doc):
 
 
 def _has_term(text, term):
-    return bool(re.search(r"(?<![a-z0-9])" + re.escape(str(term)) + r"(?![a-z0-9])", text, re.I))
+    """Count valid lexical aliases, not just verbatim JD strings.
+
+    PySpark can substantiate Spark and Apache Airflow is Airflow;
+    Git by itself does not prove CI/CD pipeline automation.
+    """
+    aliases = tuple(dict.fromkeys((str(term).lower(),) + tuple(_aliases(str(term)))))
+    return any(re.search(r"(?<![a-z0-9])" + re.escape(alias) + r"(?![a-z0-9])",
+                         text, re.I) for alias in aliases)
 
 
 def audit_junior_resume(job, master_path, resume_path, *, pdf_page_count=None):
@@ -113,6 +121,8 @@ def audit_junior_resume(job, master_path, resume_path, *, pdf_page_count=None):
     # integrity and file validation are hard gates.
     passable = all(gates.values())
     strict_95 = score >= 95 and not missing and not unsupported and passable
+    evidence = evidence_matrix(str(job.get("description") or ""),
+                               master_path, resume_path)
     return {
         "passed": passable,
         "strict_audit_passed": strict_95,
@@ -128,6 +138,9 @@ def audit_junior_resume(job, master_path, resume_path, *, pdf_page_count=None):
         "missing_jd_keywords": missing,
         "unsupported_jd_requirements": unsupported,
         "source_supported_requirements": supported,
+        "experience_evidence": evidence,
+        "supported_experience_underemphasized": evidence["supported_experience_underemphasized"],
+        "experience_not_demonstrated_in_base": evidence["experience_not_demonstrated_in_base"],
         "quality_gates": gates,
         "blocking_quality_gates": [k for k, ok in gates.items() if not ok],
         "advisory_quality_gates": (["ats_target_95"] if not strict_95 else []),

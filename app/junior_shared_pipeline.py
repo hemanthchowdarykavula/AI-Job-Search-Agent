@@ -67,6 +67,7 @@ def prepare(report_path, output_path="generated/application_manifest.json",
                         "attempt": attempts,
                         "score": candidate.get("internal_ats_score"),
                         "source_supported_missing": candidate.get("missing_jd_keywords", []),
+                        "source_experience_underemphasized": candidate.get("supported_experience_underemphasized", []),
                         "unsupported_jd_requirements": candidate.get("unsupported_jd_requirements", []),
                     })
                     if not candidate.get("passed"):
@@ -84,16 +85,23 @@ def prepare(report_path, output_path="generated/application_manifest.json",
                     # The next draft can only recover evidenced requirements
                     # not visible in the latest output, never unsupported work.
                     missing = candidate.get("missing_jd_keywords") or []
-                    if not missing:
+                    underemphasized = candidate.get("supported_experience_underemphasized") or []
+                    if not missing and not underemphasized:
                         break
                     if feedback and score <= (progress[-2].get("score") or 0):
                         break
                     feedback = {
                         "missing_source_supported_terms": missing,
+                        "underemphasized_source_demonstrated_experience": underemphasized,
                         "source_supported_terms": candidate.get("source_supported_requirements") or [],
                         "unsupported_requirements_do_not_claim": candidate.get("unsupported_jd_requirements") or [],
+                        "experience_not_demonstrated_do_not_claim": candidate.get("experience_not_demonstrated_in_base") or [],
                         "previous_internal_score": score,
-                        "rewrite_goal": "Add missing supported JD terminology to the relevant existing bullets without changing meaning or source facts.",
+                        "rewrite_goal": (
+                            "Express source-demonstrated JD responsibilities using accurate "
+                            "experience bullets and summary. Never convert a skill listing "
+                            "or a job-description requirement into invented hands-on delivery."
+                        ),
                     }
                 except Exception as exc:
                     errors.append("Attempt " + str(attempts) + ": " + str(exc))
@@ -109,9 +117,12 @@ def prepare(report_path, output_path="generated/application_manifest.json",
                 audit["optimization_history"] = progress
                 audit["optimization_passes"] = attempts
                 audit["target_reached"] = bool(audit.get("strict_audit_passed"))
-                audit["remaining_gaps"] = (
-                    audit.get("unsupported_jd_requirements") or []
-                ) + (audit.get("missing_jd_keywords") or [])
+                audit["remaining_gaps"] = list(dict.fromkeys(
+                    (audit.get("unsupported_jd_requirements") or [])
+                    + (audit.get("missing_jd_keywords") or [])
+                    + (audit.get("experience_not_demonstrated_in_base") or [])
+                    + (audit.get("supported_experience_underemphasized") or [])
+                ))
                 audit["actionable_guidance"] = (
                     "Target 95 achieved by internal scoring; independently verify application eligibility."
                     if audit["target_reached"]
