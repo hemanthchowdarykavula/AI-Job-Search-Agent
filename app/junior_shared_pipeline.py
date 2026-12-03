@@ -43,34 +43,95 @@ def prepare(report_path, output_path="generated/application_manifest.json",
                 raise RuntimeError("Saved junior master resume is unavailable")
             if raw.get("master_sha256") != junior._master_hash():
                 raise RuntimeError("Junior master changed; the JD must be regenerated against the current saved base.")
+            # Optimize toward 95 with measured, source-supported gaps only.
+            # Do not retry just because the JD requires experience the user
+            # doesn't have; such gaps must be shown honestly in the audit.
+            best_score = -1
+            best_data = None
+            best_audit = None
+            feedback = None
+            progress = []
             for attempts in range(1, MAX_RESUME_ATTEMPTS + 1):
                 try:
-                    docx, pdf, edit_count, pages = junior._make_resume(
-                        {"key": raw["external_id"], "company": raw["company"],
-                         "title": raw["title"], "description": raw["description"]},
-                        master.read_bytes())
-                    audit = audit_junior_resume(raw, master, docx, pdf_page_count=pages)
-                    artifact_validation = {
-                        "passed": bool(audit.get("quality_gates", {}).get("artifact_validation")),
-                        "page_count": pages,
-                        "renderer": "libreoffice_headless",
-                        "format_source": "user_supplied_junior_master",
-                        "source_resume_format_preserved": bool(audit.get("source_resume_preserved")),
-                    }
-                    resume_path, pdf_path = docx, pdf
-                    if audit["passed"]:
-                        next_action = "READY_TO_APPLY"
+                    job = {"key": raw["external_id"], "company": raw["company"],
+                           "title": raw["title"], "description": raw["description"]}
+                    if feedback:
+                        docx, pdf, edit_count, pages = junior._make_resume(
+                            job, master.read_bytes(), feedback=feedback)
+                    else:
+                        docx, pdf, edit_count, pages = junior._make_resume(
+                            job, master.read_bytes())
+                    candidate = audit_junior_resume(raw, master, docx,
+                                                    pdf_page_count=pages)
+                    progress.append({
+                        "attempt": attempts,
+                        "score": candidate.get("internal_ats_score"),
+                        "source_supported_missing": candidate.get("missing_jd_keywords", []),
+                        "unsupported_jd_requirements": candidate.get("unsupported_jd_requirements", []),
+                    })
+                    if not candidate.get("passed"):
+                        errors.append("Attempt " + str(attempts) +
+                                      ": factual, layout or PDF gate failed")
+                        continue
+                    score = int(candidate.get("internal_ats_score") or 0)
+                    if score > best_score:
+                        best_score = score
+                        best_audit = candidate
+                        best_data = (Path(docx).read_bytes(), Path(pdf).read_bytes(),
+                                     str(docx), str(pdf), pages)
+                    if candidate.get("strict_audit_passed"):
                         break
-                    errors.append("Content or format validation failed")
+                    # The next draft can only recover evidenced requirements
+                    # not visible in the latest output, never unsupported work.
+                    missing = candidate.get("missing_jd_keywords") or []
+                    if not missing:
+                        break
+                    if feedback and score <= (progress[-2].get("score") or 0):
+                        break
+                    feedback = {
+                        "missing_source_supported_terms": missing,
+                        "source_supported_terms": candidate.get("source_supported_requirements") or [],
+                        "unsupported_requirements_do_not_claim": candidate.get("unsupported_jd_requirements") or [],
+                        "previous_internal_score": score,
+                        "rewrite_goal": "Add missing supported JD terminology to the relevant existing bullets without changing meaning or source facts.",
+                    }
                 except Exception as exc:
-                    errors.append(str(exc))
+                    errors.append("Attempt " + str(attempts) + ": " + str(exc))
+                    # API faults are worth retrying; malformed output or
+                    # factual violations cannot be disguised with an ATS score.
                     if attempts >= MAX_RESUME_ATTEMPTS:
-                        raise
+                        break
+            if best_data:
+                docx_bytes, pdf_bytes, docx, pdf, pages = best_data
+                Path(docx).write_bytes(docx_bytes)
+                Path(pdf).write_bytes(pdf_bytes)
+                audit = best_audit
+                audit["optimization_history"] = progress
+                audit["optimization_passes"] = attempts
+                audit["target_reached"] = bool(audit.get("strict_audit_passed"))
+                audit["remaining_gaps"] = (
+                    audit.get("unsupported_jd_requirements") or []
+                ) + (audit.get("missing_jd_keywords") or [])
+                audit["actionable_guidance"] = (
+                    "Target 95 achieved by internal scoring; independently verify application eligibility."
+                    if audit["target_reached"]
+                    else "95 not achieved. Review the disclosed gaps; add only actual experience to the base resume."
+                )
+                artifact_validation = {
+                    "passed": bool(audit.get("quality_gates", {}).get("artifact_validation")),
+                    "page_count": pages,
+                    "renderer": "libreoffice_headless",
+                    "format_source": "user_supplied_junior_master",
+                    "source_resume_format_preserved": bool(audit.get("source_resume_preserved")),
+                }
+                resume_path, pdf_path = docx, pdf
+                next_action = "READY_TO_APPLY"
             else:
-                next_action = "HOLD_ARTIFACT_VALIDATION"
-            if not audit.get("passed"):
-                next_action = "HOLD_CONTENT_CORRECTNESS"
-                # Do not publish a resume that failed factual or layout gates.
+                next_action = "HOLD_RESUME_ERROR" if errors else "HOLD_CONTENT_CORRECTNESS"
+                audit = audit or {
+                    "passed": False, "error": "; ".join(errors) or "No safe output",
+                    "internal_ats_score": None, "target": 95
+                }
                 resume_path = pdf_path = None
         except Exception as exc:
             next_action = "RETRY_RESUME_GENERATION" if any(

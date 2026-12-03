@@ -283,7 +283,7 @@ def _editable_paragraphs(document):
     return chosen[:85]
 
 
-def _openai_edits(jd, original, chosen):
+def _openai_edits(jd, original, chosen, feedback=None):
     """Use the same structured Responses API settings as production tailoring.
 
     Earlier junior requests omitted JSON-mode and configured reasoning /
@@ -309,7 +309,12 @@ def _openai_edits(jd, original, chosen):
         "names, chronology, projects, education, headings and paragraph counts. "
         "Return ONLY a JSON object with an 'edits' array, each item containing "
         "an integer editable paragraph index and its rewritten string. "
-        "Retain truthful experience, concise bullets and the source format."
+        "Retain truthful experience, concise bullets and the source format. "
+        "Optimize against the actual JD instead of copying JD keywords into "
+        "unsupported experience: prioritize substantiated requirements in "
+        "summary, skills, and matching project/employer bullets. "
+        "Use exact relevant terminology only where the source already "
+        "demonstrates that skill. If a requirement is absent, omit it."
     )
     prompt = {
         "task": instruction,
@@ -317,6 +322,9 @@ def _openai_edits(jd, original, chosen):
         "source_resume_paragraphs": source_text,
         "editable_paragraphs": allowed,
         "previously_uploaded_base": True,
+        "optimization_feedback": feedback or {},
+        "ats_target": 95,
+        "priority": "restate evidenced JD competencies in the relevant resume sections",
     }
     # Mirror the shared pipeline's body format and model settings rather than
     # using a second, incompatible ad-hoc Responses API implementation.
@@ -395,14 +403,19 @@ def _replace_preserving_paragraph_style(p, new):
                              not ("list" in (p.style.name or "").lower()) else style["body_pt"])
 
 
-def _make_resume(row, master_blob):
+def _make_resume(row, master_blob, feedback=None):
     original = Document(io.BytesIO(master_blob))
     texts = [p.text.strip() for p in original.paragraphs]
     chosen = _editable_paragraphs(original)
     if not chosen:
         raise RuntimeError("Junior master DOCX has no editable summary/skills/bullet paragraphs.")
-    edits = _openai_edits({"company": row["company"], "title": row["title"],
-                           "description": row["description"]}, texts, chosen)
+    jd = {"company": row["company"], "title": row["title"],
+          "description": row["description"]}
+    # The first draft has the same call signature as older generators; later
+    # attempts receive a focused ATS gap report, but may edit only factual
+    # source-supported skills.
+    edits = (_openai_edits(jd, texts, chosen, feedback=feedback)
+             if feedback else _openai_edits(jd, texts, chosen))
     allowed = dict(chosen)
     changes = 0
     for entry in edits:

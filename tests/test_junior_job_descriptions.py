@@ -649,3 +649,82 @@ def test_source_pdf_links_are_clickable_without_environment_footers(monkeypatch,
     assert "Environment:" not in visible
     assert "Cigna Healthcare" not in visible and "Target Corporation" not in visible
     assert "Pizza Sales Analysis" in visible
+
+
+def test_optimizer_revises_only_supported_missing_terms(junior_workspace, monkeypatch):
+    from app import junior_shared_pipeline as pipeline
+    import json
+    junior.set_master_docx(master_docx())
+    row=junior.add_description(junior.JuniorDescription(description=JD, company="Example"))
+    raw={"external_id":row["key"],"company":row["company"],"title":row["title"],
+         "description":JD,"resume_profile":"junior_data_engineer",
+         "master_sha256":row["master_sha256"]}
+    report=junior_workspace/"optimization_input.json"
+    report.write_text(json.dumps({"results":[{"action":"FINAL_JD_VERIFIED","job":raw}]}))
+    calls=[]
+    def fake_generate(item, base, feedback=None):
+        calls.append(feedback)
+        folder=junior_workspace/"drafts"
+        folder.mkdir(exist_ok=True)
+        docx=folder/"generated.docx"
+        pdf=folder/"generated.pdf"
+        docx.write_bytes(b"draft_"+str(len(calls)).encode())
+        pdf.write_bytes(b"pdf_"+str(len(calls)).encode())
+        return str(docx),str(pdf),len(calls),2
+    def audit(*a,**k):
+        n=len(calls)
+        return {"passed":True,"strict_audit_passed":n==2,
+                "internal_ats_score":80 if n==1 else 96,
+                "quality_gates":{"artifact_validation":True},
+                "source_resume_preserved":True,
+                "missing_jd_keywords":["SQL"] if n==1 else [],
+                "unsupported_jd_requirements":["REST API"],
+                "source_supported_requirements":["SQL","Python"]}
+    monkeypatch.setattr(junior,"_make_resume",fake_generate)
+    monkeypatch.setattr(pipeline,"audit_junior_resume",audit)
+    result=pipeline.prepare(str(report),str(junior_workspace/"manifest.json"))[0]
+    assert len(calls)==2
+    assert calls[0] is None
+    assert calls[1]["missing_source_supported_terms"]==["SQL"]
+    assert calls[1]["unsupported_requirements_do_not_claim"]==["REST API"]
+    assert result["ats_audit"]["internal_ats_score"]==96
+    assert result["ats_audit"]["target_reached"] is True
+    assert result["generation_attempts"]==2
+    assert Path(result["pdf_path"]).read_bytes()==b"pdf_2"
+
+
+def test_optimizer_discloses_unachievable_95_and_stops(junior_workspace, monkeypatch):
+    from app import junior_shared_pipeline as pipeline
+    import json
+    junior.set_master_docx(master_docx())
+    row=junior.add_description(junior.JuniorDescription(description=JD, company="Example"))
+    raw={"external_id":row["key"],"company":row["company"],"title":row["title"],
+         "description":JD,"resume_profile":"junior_data_engineer",
+         "master_sha256":row["master_sha256"]}
+    report=junior_workspace/"no_supported_gaps_input.json"
+    report.write_text(json.dumps({"results":[{"action":"FINAL_JD_VERIFIED","job":raw}]}))
+    calls=[]
+    def fake_generate(item, base, feedback=None):
+        calls.append(feedback)
+        folder=junior_workspace/"drafts"
+        folder.mkdir(exist_ok=True)
+        docx=folder/"generated.docx"
+        pdf=folder/"generated.pdf"
+        docx.write_bytes(b"valid_docx")
+        pdf.write_bytes(b"valid_pdf")
+        return str(docx),str(pdf),1,2
+    def audit(*a,**k):
+        return {"passed":True,"strict_audit_passed":False,
+                "internal_ats_score":79,"quality_gates":{"artifact_validation":True},
+                "source_resume_preserved":True,"missing_jd_keywords":[],
+                "unsupported_jd_requirements":["RBAC","API Gateway"],
+                "source_supported_requirements":["SQL","Python"]}
+    monkeypatch.setattr(junior,"_make_resume",fake_generate)
+    monkeypatch.setattr(pipeline,"audit_junior_resume",audit)
+    result=pipeline.prepare(str(report),str(junior_workspace/"manifest.json"))[0]
+    assert len(calls)==1
+    assert result["next_action"]=="READY_TO_APPLY"
+    assert result["ats_audit"]["internal_ats_score"]==79
+    assert result["ats_audit"]["target_reached"] is False
+    assert "RBAC" in result["ats_audit"]["remaining_gaps"]
+    assert "95 not achieved" in result["ats_audit"]["actionable_guidance"]
