@@ -462,10 +462,7 @@ button.primary{background:#2f73df;border-color:#4388f4;color:white;font-weight:7
 <a class="active" href="/junior-data-engineer">🎓 Junior Data Engineer</a></nav></aside>
 <main><h1>Junior Data Engineer — Resume Tailoring</h1>
 <p class="muted">A separate fourth path for junior and entry-level roles. Your previously supplied Data Engineer PDF is already saved as the default junior base resume. Just paste each job description. We keep your actual employers, dates, education and technologies tied to your uploaded resume. Generated documents are drafts for your review; pasted jobs are not independently verified open positions.</p>
-<section class="panel"><h3>1. Your saved Junior Data Engineer base resume</h3>
-<p class="note" id="profileStatus">Loading saved base resume…</p>
-<p class="note">Source: Hemanth_Chowdary_Kavula_Data_Engineer_Resume.pdf (December 3, 2026). No upload is necessary. This junior profile does not replace your senior master resume.</p></section>
-<section class="panel"><h3>2. Paste Junior Data Engineer job description</h3>
+<section class="panel"><h3>1. Paste Junior Data Engineer job description</h3>
 <form id="form"><div class="grid"><div><label for="title">Job title</label>
 <input id="title" maxlength="180" value="Junior Data Engineer"></div>
 <div><label for="company">Company (optional)</label>
@@ -475,12 +472,10 @@ button.primary{background:#2f73df;border-color:#4388f4;color:white;font-weight:7
 <textarea id="description" minlength="60" maxlength="50000" required placeholder="Paste job responsibilities and requirements here..."></textarea>
 <button class="primary" id="generate" type="submit">Generate Junior Resume</button>
 <button id="refresh" type="button">Refresh</button><span class="note" id="message"></span></form></section>
-<section class="panel"><h3>3. Junior resumes</h3><div id="jobs" class="note">Loading…</div></section>
+<section class="panel"><h3>2. Junior resumes</h3><div id="jobs" class="note">Loading…</div></section>
 </main></div><script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function profile(){let r=await fetch('/api/junior-jds/profile',{cache:'no-store'});let d=await r.json();
-$('profileStatus').textContent=d.configured?'Base resume saved and ready — just paste a job description.':'Default base resume unavailable; contact support.';return d.configured}
 async function refresh(){try{let r=await fetch('/api/junior-jds',{cache:'no-store'});if(!r.ok)throw Error('Unable to load junior resumes');
 let d=await r.json();$('jobs').innerHTML=(d.jobs||[]).map(x=>'<div class="item"><strong>'+esc(x.title)+'</strong>'+
 '<div class="note">'+esc(x.company)+' · '+esc(x.status)+'</div>'+
@@ -497,7 +492,7 @@ $('description').value='';$('message').textContent='Junior resume queued. Refres
 $('jobs').onclick=async e=>{let b=e.target.closest('button');if(!b)return;let key=b.dataset.retry||b.dataset.delete;let action=b.dataset.retry?'retry':'delete';if(action==='delete'&&!confirm('Delete this junior resume draft?'))return;
 b.disabled=true;try{let r=await fetch('/api/junior-jds/'+encodeURIComponent(key)+(action==='retry'?'/retry':''),{method:action==='retry'?'POST':'DELETE'});
 if(!r.ok)throw Error('Action failed');await refresh()}catch(e){alert(e.message);b.disabled=false}};
-$('refresh').onclick=refresh;profile();refresh();setInterval(refresh,12000);
+$('refresh').onclick=refresh;refresh();setInterval(refresh,12000);
 </script></body></html>'''
 
 
