@@ -45,6 +45,7 @@ LOCK = threading.RLock()
 GENERATION_LOCK = threading.Lock()
 router = APIRouter(dependencies=[Depends(_authenticate)])
 MAX_DOCX_BYTES = 5 * 1024 * 1024
+OPTIMIZER_VERSION = "junior_evidenced_ats_v2"
 PROCESSING = {"QUEUED", "GENERATING_RESUME"}
 
 
@@ -199,11 +200,11 @@ def _flag_outdated_format_results():
         changed = False
         for row in state["jobs"].values():
             if (row.get("status") == "RESUME_READY"
-                    and row.get("format_version") != STYLE_MARKER):
+                    and (row.get("format_version") != STYLE_MARKER or row.get("optimizer_version") != OPTIMIZER_VERSION)):
                 row["status"] = "HOLD_FORMAT_UPDATE"
                 row["next_action"] = "HOLD_FORMAT_UPDATE"
-                row["error"] = ("Previous PDF used the old layout and filename. "
-                                "Click Retry to regenerate in the approved Paste JD format.")
+                row["error"] = ("Previous result predates current formatting or ATS optimization. "
+                                "Click Retry to regenerate using the saved JD and junior base resume.")
                 row["updated_at"] = _now()
                 changed = True
         if changed:
@@ -493,7 +494,7 @@ def process_description(key):
             row = state["jobs"].get(key)
             if not row:
                 raise HTTPException(404, "Junior job description not found")
-            if row["status"] == "RESUME_READY" and row.get("format_version") == STYLE_MARKER:
+            if (row["status"] == "RESUME_READY" and row.get("format_version") == STYLE_MARKER and row.get("optimizer_version") == OPTIMIZER_VERSION):
                 return _public(row)
             row.update({"status": "GENERATING_RESUME", "error": None, "updated_at": _now()})
             _save(state)
@@ -555,6 +556,7 @@ def process_description(key):
                 "artifact_validation": result.get("artifact_validation"),
                 "resume_tailoring_policy": result.get("resume_tailoring_policy"),
                 "format_version": STYLE_MARKER if ready else None,
+                "optimizer_version": OPTIMIZER_VERSION if ready else None,
                 "error": None if ready else (result.get("ats_audit") or {}).get("error")
                          or (result.get("artifact_validation") or {}).get("reason")
                          or "Resume did not pass its content and PDF validation gates.",
