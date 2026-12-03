@@ -107,6 +107,7 @@ def test_generation_changes_only_allowed_paragraphs(junior_workspace, monkeypatc
         Path(pdf).write_bytes(b"%PDF-1.4\n%%EOF")
         return True, "ok"
     monkeypatch.setattr(junior, "_native_convert", convert)
+    monkeypatch.setattr(junior, "validate_junior_format", lambda _: {"passed": True, "reasons": []})
 
     class PdfStub:
         pages = [type("Page", (), {"extract_text": lambda self: (
@@ -448,3 +449,56 @@ def test_repair_corrupted_pdf_base_without_requesting_resume_again(junior_worksp
     repaired = Document(junior.MASTER_PATH)
     assert any(p.text.startswith("Mastercard |") for p in repaired.paragraphs)
     assert not junior._is_corrupted_pdf_reconstruction(junior.MASTER_PATH)
+
+
+def test_junior_shared_word_format_and_company_filename(junior_workspace, monkeypatch):
+    """Junior source must adopt paste-JD typography, not senior employers."""
+    from app.junior_seed import from_pdf_text
+    from app.junior_format import validate_junior_format, STYLE_MARKER, DATE_RE
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    assert DATE_RE.match("Mastercard | San Francisco, CA    May 2025 – Sep 2025")
+    sample = (
+        "Hemanth Chowdary Kavula\nData Engineer\n"
+        "PROFESSIONAL SUMMARY\n"
+        "Data Engineer with hands-on experience developing SQL Python and PySpark pipelines for reporting.\n"
+        "TECHNICAL SKILLS\nProgramming Languages: Python, SQL\n"
+        "PROFESSIONAL EXPERIENCE\n"
+        "Fidelity Investments | Jersey City, NJ        Jan 2026 – Present\n"
+        "Data Engineer\n"
+        "• Built Python ETL pipelines for financial reporting.\n"
+        "Mastercard | San Francisco, CA        May 2025 – Sep 2025\n"
+        "Data Engineer Intern\n"
+        "• Implemented SQL transformations for reporting.\n"
+        "Arshil Digital Private Limited | Hyderabad, India        April 2023 – Nov 2023\n"
+        "Junior Developer Intern\n"
+        "• Automated Python validation scripts.\n"
+        "PROJECTS\nPizza Sales Analysis | GitHub\n"
+        "• Wrote 14 SQL queries for sales analysis.\n"
+        "Technologies: Python, SQL\nEDUCATION\n"
+        "Master of Science in Computer Science        Jan 2024 – Dec 2025\n"
+        "Rowan University | Glassboro, NJ\n"
+    )
+    docx_bytes=from_pdf_text(sample)
+    junior.MASTER_PATH.parent.mkdir(parents=True, exist_ok=True)
+    junior.MASTER_PATH.write_bytes(docx_bytes)
+    doc=Document(junior.MASTER_PATH)
+    assert doc.core_properties.keywords==STYLE_MARKER
+    assert doc.paragraphs[0].alignment==WD_ALIGN_PARAGRAPH.LEFT
+    assert doc.paragraphs[0].runs[0].font.size.pt==18
+    assert validate_junior_format(junior.MASTER_PATH)["passed"]
+    assert any(r.bold and r.text == "Python" for p in doc.paragraphs for r in p.runs)
+    assert any("\t" in p.text for p in doc.paragraphs if p.text.startswith("Fidelity Investments"))
+    submitted=junior.add_description(junior.JuniorDescription(
+        company="Example Company", title="Junior Data Engineer", description=JD))
+    monkeypatch.setattr(junior, "_openai_edits", lambda *a: [{"index": 3,
+                          "text": "Data Engineer with hands-on experience developing Python SQL and PySpark pipelines for reliable reporting."}])
+    monkeypatch.setattr(junior, "_find_office", lambda: "/mock/soffice")
+    monkeypatch.setattr(junior, "_native_convert", lambda docx, pdf: (Path(pdf).write_bytes(b"%PDF"+"test".encode()*100) and True, "ok"))
+    monkeypatch.setattr(junior, "PdfReader", lambda _: type("Reader",(),{"pages":[
+        type("Page",(),{"extract_text":lambda _: "Hemanth Chowdary Kavula " + "resume data "*50})(),
+        type("Page",(),{"extract_text":lambda _: "Projects and education " *25})()]})())
+    paths=junior._make_resume({"key":submitted["key"], "company":"Example Company",
+                             "title":"Junior Data Engineer","description":JD},docx_bytes)
+    assert Path(paths[0]).name=="Hemanth_Kavula_Example_Company_Junior_Data_Engineer.docx"
+    assert Path(paths[1]).name=="Hemanth_Kavula_Example_Company_Junior_Data_Engineer.pdf"
+    assert paths[-1]==2

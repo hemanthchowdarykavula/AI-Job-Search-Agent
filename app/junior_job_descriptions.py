@@ -26,6 +26,9 @@ from pydantic import BaseModel, Field
 from pypdf import PdfReader
 
 from app.junior_seed import seed_default_master
+from app.junior_format import STYLE_MARKER, _style, _emphasize, validate_junior_format
+from app.reference_resume_formatter import canonical_resume_title
+from app.resume_generator import clean_company_name, safe_name
 from app import manual_job_links
 from app.pasted_job_descriptions import PAGE as SHARED_PASTED_JD_PAGE
 from app.pasted_job_descriptions import _authenticate
@@ -85,7 +88,17 @@ def _is_corrupted_pdf_reconstruction(path: Path) -> bool:
             and any(name in p.text for name in ("Pizza Sales Analysis | GitHub", "Personal Portfolio Website | GitHub"))
             for p in doc.paragraphs
         )
-        return incorrect_bullet or incorrect_project
+        # v1 also used a centered, tiny, unstyled header unlike the approved
+        # Paste Job Description template. Upgrade this known generated layout,
+        # but do not overwrite user-authored independent Word templates.
+        legacy_header = (
+            bool(doc.paragraphs)
+            and doc.paragraphs[0].alignment is not None
+            and doc.paragraphs[0].alignment == 1
+            and "Hemanth" in doc.paragraphs[0].text
+            and doc.core_properties.keywords != STYLE_MARKER
+        )
+        return incorrect_bullet or incorrect_project or legacy_header
     except (OSError, ValueError):
         return False
 
@@ -299,15 +312,33 @@ def _openai_edits(jd, original, chosen):
     return edits
 
 def _replace_preserving_paragraph_style(p, new):
-    """Keep the paragraph formatting, indentation, bullet numbering and first
-    run's character styling without changing section geometry or chronology.
+    """Keep template paragraph geometry and regenerate selective bold runs.
+
+    The previous version put ALL rewritten text in the first run, stripping
+    selective tool highlights and sometimes bolding an entire technical row.
     """
-    if not p.runs:
-        p.add_run(new)
-        return
-    p.runs[0].text = new
-    for run in p.runs[1:]:
+    from docx.shared import Pt
+    style = _style()
+    old = p.text.strip()
+    for run in p.runs:
         run.text = ""
+    if ":" in new and ":" in old and old.split(":", 1)[0].strip() == new.split(":", 1)[0].strip():
+        label, rest = new.split(":", 1)
+        r = p.add_run(label + ":")
+        r.bold = True
+        r.font.name = "Calibri"
+        r.font.size = Pt(style["body_pt"])
+        r = p.add_run(rest)
+        r.font.name = "Calibri"
+        r.font.size = Pt(style["body_pt"])
+    else:
+        segments = _emphasize(new, 6 if len(new) > 150 else 2)
+        for value, strong in segments:
+            r = p.add_run(value)
+            r.bold = strong
+            r.font.name = "Calibri"
+            r.font.size = Pt(style["summary_pt"] if len(new) > 150 and
+                             not ("list" in (p.style.name or "").lower()) else style["body_pt"])
 
 
 def _make_resume(row, master_blob):
@@ -341,11 +372,23 @@ def _make_resume(row, master_blob):
         raise RuntimeError("No safe JD-specific edits could be validated; the source resume was not changed.")
     target = ARTIFACT_DIR / row["key"]
     target.mkdir(parents=True, exist_ok=True)
-    docx_path = target / "Junior_Data_Engineer_Tailored.docx"
+    # SAME naming convention as Paste Job Description (senior renderer):
+    # Hemanth_Kavula_{Employer}_{Position}.docx/pdf
+    stem = (
+        "Hemanth_Kavula_"
+        + safe_name(clean_company_name(row.get("company") or "Employer Not Specified"))
+        + "_"
+        + safe_name(canonical_resume_title(row.get("title") or "Junior Data Engineer"))
+    )
+    docx_path = target / (stem + ".docx")
     original.save(docx_path)
+    format_check = validate_junior_format(docx_path)
+    if not format_check["passed"]:
+        raise RuntimeError("Junior resume differs from approved Paste JD Word format: "
+                           + "; ".join(format_check["reasons"]))
     # Unlike the senior-only PDF contract, junior resumes may be 1 or 2 pages
     # depending on the uploaded source. Validate rendering and text preservation.
-    pdf_path = target / "Junior_Data_Engineer_Tailored.pdf"
+    pdf_path = target / (stem + ".pdf")
     if not _find_office():
         raise RuntimeError("LibreOffice is required on Railway to produce a validated PDF.")
     ok, reason = _native_convert(docx_path, pdf_path)
@@ -353,7 +396,7 @@ def _make_resume(row, master_blob):
         raise RuntimeError("PDF rendering failed: " + reason)
     pdf = PdfReader(str(pdf_path))
     text = "\n".join(p.extract_text() or "" for p in pdf.pages)
-    if not 1 <= len(pdf.pages) <= 3 or len(text.strip()) < 180:
+    if len(pdf.pages) != 2 or len(text.strip()) < 180:
         raise RuntimeError("Generated resume PDF did not pass page/text validation.")
     source = " ".join(texts).lower()
     output = text.lower()
@@ -606,8 +649,12 @@ def download(key: str, kind: str):
     path = _artifact(row, kind)
     if not path:
         raise HTTPException(404, "Resume artifact is unavailable")
-    return FileResponse(path, media_type=("application/pdf" if kind == "pdf" else
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"))
+    media = ("application/pdf" if kind == "pdf" else
+             "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+    disposition = "inline" if kind == "pdf" else "attachment"
+    return FileResponse(path, media_type=media, headers={
+        "Content-Disposition": disposition + '; filename="' + path.name + '"'
+    })
 
 
 # Reuse the EXACT pasted-JD UI workflow, changing only its destination,

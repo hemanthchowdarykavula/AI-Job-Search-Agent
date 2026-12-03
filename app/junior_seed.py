@@ -14,6 +14,7 @@ from pathlib import Path
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Inches, Pt, RGBColor
+from app.junior_format import apply_junior_format
 
 SEED_TEXT_PATH = Path(__file__).resolve().parents[1] / "data" / "junior_base_resume.txt"
 HEADINGS = {"PROFESSIONAL SUMMARY", "TECHNICAL SKILLS", "PROFESSIONAL EXPERIENCE",
@@ -143,6 +144,9 @@ def from_pdf_text(text: str) -> bytes:
             for r in p.runs:
                 r.bold = True
         p.paragraph_format.keep_together = True
+    # Match the approved Paste Job Description Word-format policy while
+    # retaining the user's junior-only source facts.
+    apply_junior_format(doc)
     output = io.BytesIO()
     doc.save(output)
     return output.getvalue()
