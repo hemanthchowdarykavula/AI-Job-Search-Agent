@@ -464,6 +464,7 @@ def test_junior_shared_word_format_and_company_filename(junior_workspace, monkey
     assert DATE_RE.match("Mastercard | San Francisco, CA    May 2025 – Sep 2025")
     sample = (
         "Hemanth Chowdary Kavula\nData Engineer\n"
+        "user@example.com | linkedin.com/in/junior-user\n"
         "PROFESSIONAL SUMMARY\n"
         "Data Engineer with hands-on experience developing SQL Python and PySpark pipelines for reporting.\n"
         "TECHNICAL SKILLS\nProgramming Languages: Python, SQL\n"
