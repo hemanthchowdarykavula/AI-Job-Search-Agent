@@ -134,3 +134,37 @@ def test_junior_routes_and_all_four_dashboard_navigation():
     root = Path(__file__).resolve().parents[1]
     for name in ("dashboard.py", "manual_job_links.py", "pasted_job_descriptions.py"):
         assert "/junior-data-engineer" in (root / "app" / name).read_text(encoding="utf-8")
+
+
+def test_saved_pdf_seed_requires_no_repeat_upload(junior_workspace, monkeypatch):
+    source = (
+        "Hemanth Chowdary Kavula\n"
+        "Data Engineer\n"
+        "PROFESSIONAL SUMMARY\n"
+        "Data engineer with Python and SQL skills building ETL data processing pipelines.\n"
+        "TECHNICAL SKILLS\n"
+        "Programming Languages: Python, SQL, Java\n"
+        "PROFESSIONAL EXPERIENCE\n"
+        "Fidelity Investments | Jersey City, NJ | Jan 2026 – Present\n"
+        "Data Engineer\n"
+        "• Built SQL transformations for reporting datasets.\n"
+        "PROJECTS\n"
+        "Example Project | GitHub\n"
+        "• Developed Python analytics scripts and SQL reports.\n"
+        "EDUCATION\n"
+        "Master of Science in Computer Science\n"
+        "Rowan University\n"
+    )
+    monkeypatch.setenv("JUNIOR_BASE_RESUME_TEXT", source)
+    assert not junior.MASTER_PATH.exists()
+    profile = junior.get_profile()
+    assert profile["configured"] is True
+    assert profile["source"] == "user_supplied_pdf_2026_12_03"
+    assert junior.MASTER_PATH.is_file()
+    doc = Document(junior.MASTER_PATH)
+    full = "\n".join(p.text for p in doc.paragraphs)
+    assert "Fidelity Investments" in full
+    assert "Rowan University" in full
+    row = junior.add_description(junior.JuniorDescription(description=JD))
+    assert row["key"].startswith("junior-jd-")
+    assert row["master_sha256"] == profile["sha256"]

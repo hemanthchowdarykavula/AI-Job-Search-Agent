@@ -25,6 +25,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
 
+from app.junior_seed import seed_default_master
 from app.pasted_job_descriptions import _authenticate
 from app.pdf_export import _find_office, _native_convert
 
@@ -67,7 +68,21 @@ def _save(value):
     _atomic_write(STATE_FILE, json.dumps(value, indent=2).encode("utf-8"))
 
 
+def _ensure_master():
+    # Default to the user's saved Dec 3 PDF-derived base; never overwrite a
+    # separately uploaded junior DOCX already present on the Railway volume.
+    if MASTER_PATH.is_file():
+        return
+    with LOCK:
+        if MASTER_PATH.is_file():
+            return
+        seeded = seed_default_master()
+        if seeded:
+            _atomic_write(MASTER_PATH, seeded)
+
+
 def _master_hash():
+    _ensure_master()
     return hashlib.sha256(MASTER_PATH.read_bytes()).hexdigest() if MASTER_PATH.is_file() else None
 
 
@@ -118,6 +133,7 @@ def _artifact(row, kind):
 
 
 def add_description(data: JuniorDescription):
+    _ensure_master()
     if not MASTER_PATH.is_file():
         raise ValueError("Upload the Junior Data Engineer master resume first.")
     company = data.company.strip() or "Employer Not Specified"
@@ -299,6 +315,7 @@ def process_description(key):
                 return _public(row)
             row.update({"status": "GENERATING_RESUME", "error": None, "updated_at": _now()})
             _save(state)
+            _ensure_master()
             master_blob = MASTER_PATH.read_bytes() if MASTER_PATH.exists() else b""
             actual_sha = hashlib.sha256(master_blob).hexdigest() if master_blob else ""
         try:
@@ -334,7 +351,8 @@ def recover_interrupted():
 
 @router.get("/api/junior-jds/profile")
 def get_profile():
-    return {"configured": MASTER_PATH.is_file(), "sha256": _master_hash()}
+    return {"configured": bool(_master_hash()), "sha256": _master_hash(),
+            "source": "user_supplied_pdf_2026_12_03"}
 
 
 @router.put("/api/junior-jds/profile")
@@ -443,12 +461,10 @@ button.primary{background:#2f73df;border-color:#4388f4;color:white;font-weight:7
 <a href="/pasted-jds">📝 Paste Job Description</a>
 <a class="active" href="/junior-data-engineer">🎓 Junior Data Engineer</a></nav></aside>
 <main><h1>Junior Data Engineer — Resume Tailoring</h1>
-<p class="muted">A separate fourth path for junior and entry-level roles. Upload the junior master DOCX once, then paste each job description. We keep your actual employers, dates, education and technologies tied to your uploaded resume. Generated documents are drafts for your review; pasted jobs are not independently verified open positions.</p>
-<section class="panel"><h3>1. Junior master resume</h3>
-<p class="note" id="profileStatus">Checking junior resume…</p>
-<input id="master" type="file" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document">
-<button id="upload">Save Junior Resume</button>
-<p class="note">Upload an editable Word DOCX (up to 5 MB). This never replaces your Senior Data Engineer master resume.</p></section>
+<p class="muted">A separate fourth path for junior and entry-level roles. Your previously supplied Data Engineer PDF is already saved as the default junior base resume. Just paste each job description. We keep your actual employers, dates, education and technologies tied to your uploaded resume. Generated documents are drafts for your review; pasted jobs are not independently verified open positions.</p>
+<section class="panel"><h3>1. Your saved Junior Data Engineer base resume</h3>
+<p class="note" id="profileStatus">Loading saved base resume…</p>
+<p class="note">Source: Hemanth_Chowdary_Kavula_Data_Engineer_Resume.pdf (December 3, 2026). No upload is necessary. This junior profile does not replace your senior master resume.</p></section>
 <section class="panel"><h3>2. Paste Junior Data Engineer job description</h3>
 <form id="form"><div class="grid"><div><label for="title">Job title</label>
 <input id="title" maxlength="180" value="Junior Data Engineer"></div>
@@ -464,7 +480,7 @@ button.primary{background:#2f73df;border-color:#4388f4;color:white;font-weight:7
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function profile(){let r=await fetch('/api/junior-jds/profile',{cache:'no-store'});let d=await r.json();
-$('profileStatus').textContent=d.configured?'Junior resume saved and ready.':'No junior resume uploaded yet.';return d.configured}
+$('profileStatus').textContent=d.configured?'Base resume saved and ready — just paste a job description.':'Default base resume unavailable; contact support.';return d.configured}
 async function refresh(){try{let r=await fetch('/api/junior-jds',{cache:'no-store'});if(!r.ok)throw Error('Unable to load junior resumes');
 let d=await r.json();$('jobs').innerHTML=(d.jobs||[]).map(x=>'<div class="item"><strong>'+esc(x.title)+'</strong>'+
 '<div class="note">'+esc(x.company)+' · '+esc(x.status)+'</div>'+
@@ -474,10 +490,6 @@ let d=await r.json();$('jobs').innerHTML=(d.jobs||[]).map(x=>'<div class="item">
 (x.status==='HOLD_RESUME_ERROR'?'<button data-retry="'+esc(x.key)+'">Retry</button>':'')+
 '<button data-delete="'+esc(x.key)+'">Delete</button></div>').join('')||'No junior descriptions added yet.';
 }catch(e){$('message').textContent=e.message}}
-$('upload').onclick=async()=>{let file=$('master').files[0];if(!file){$('message').textContent='Select your DOCX first.';return}
-if(!file.name.toLowerCase().endsWith('.docx')){$('message').textContent='DOCX only.';return}
-try{let r=await fetch('/api/junior-jds/profile',{method:'PUT',headers:{'Content-Type':'application/vnd.openxmlformats-officedocument.wordprocessingml.document'},body:file});
-let d=await r.json();if(!r.ok)throw Error(d.detail||'Upload failed');$('message').textContent='Junior master resume saved.';await profile()}catch(e){$('message').textContent=e.message}};
 $('form').onsubmit=async e=>{e.preventDefault();$('generate').disabled=true;try{let r=await fetch('/api/junior-jds',{method:'POST',headers:{'Content-Type':'application/json'},
 body:JSON.stringify({description:$('description').value,title:$('title').value,company:$('company').value,url:$('url').value})});
 let d=await r.json();if(!r.ok)throw Error(d.detail||'Could not start generation');
