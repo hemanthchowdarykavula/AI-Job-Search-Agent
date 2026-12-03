@@ -492,7 +492,7 @@ def test_junior_shared_word_format_and_company_filename(junior_workspace, monkey
     assert doc.paragraphs[0].alignment==WD_ALIGN_PARAGRAPH.CENTER
     assert doc.paragraphs[1].alignment==WD_ALIGN_PARAGRAPH.CENTER
     assert doc.paragraphs[2].alignment==WD_ALIGN_PARAGRAPH.CENTER
-    assert doc.paragraphs[0].runs[0].font.size.pt==15.4
+    assert doc.paragraphs[0].runs[0].font.size.pt==15
     assert sum(p.text.startswith("Environment:") for p in doc.paragraphs)==3
     assert any(p._p.xpath("./w:pPr/w:pBdr/w:bottom") for p in doc.paragraphs
                if p.text=="PROFESSIONAL EXPERIENCE")

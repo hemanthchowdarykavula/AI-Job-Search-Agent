@@ -124,7 +124,7 @@ def apply_junior_format(doc, *, update_document_marker=True):
             p.alignment=WD_ALIGN_PARAGRAPH.CENTER
             pf.space_before=Pt(2)
             pf.space_after=Pt(3)
-            _replace_runs(p,[(value,True)],15.4,BLUE)
+            _replace_runs(p,[(value,True)],15,BLUE)
         elif i==1 and section=="":
             p.alignment=WD_ALIGN_PARAGRAPH.CENTER
             pf.space_after=Pt(4)
