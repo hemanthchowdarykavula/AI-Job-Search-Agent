@@ -141,6 +141,7 @@ def add_description(data: JuniorDescription):
     company = data.company.strip() or "Employer Not Specified"
     title = data.title.strip() or "Junior Data Engineer"
     description = data.description.strip()
+    url = manual_job_links._normalize_url(data.url) if data.url.strip() else ""
     profile_sha = _master_hash()
     payload = [company.lower(), title.lower(), description, profile_sha]
     digest = hashlib.sha256(json.dumps(payload).encode("utf-8")).hexdigest()[:24]
@@ -150,7 +151,7 @@ def add_description(data: JuniorDescription):
         if key in state["jobs"]:
             return _public(state["jobs"][key])
         row = {"key": key, "company": company, "title": title,
-               "description": description, "url": data.url.strip(),
+               "description": description, "url": url,
                "status": "QUEUED", "next_action": None, "error": None,
                "master_sha256": profile_sha, "created_at": _now(),
                "updated_at": _now(), "resume_path": None, "pdf_path": None,
