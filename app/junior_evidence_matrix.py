@@ -24,7 +24,7 @@ REQUIREMENTS = (
      r"(?:automate|develop|build|create|wrote).{0,110}(?:python|script)|(?:python|script).{0,110}(?:automat|extract|transform)"),
     ("deployment_automation", r"ci/cd|deployment automat|devops|infrastructure.as.code",
      r"(?:automate|build|implement|maintain).{0,115}(?:ci/cd|jenkins pipeline|deployment|release pipeline|terraform)|(?:ci/cd|jenkins pipeline).{0,115}(?:automate|deploy|build)"),
-    ("serverless_containers", r"serverless|container|function.as.a.service|batch compute",
+    ("serverless_containers", r"serverless|container|docker|kubernetes|lambda|function.as.a.service|batch compute",
      r"(?:develop|build|deploy|operate|implement).{0,110}(?:lambda|docker|kubernetes|ecs|batch|cloud run)|(?:lambda|docker|kubernetes|ecs).{0,100}(?:deploy|container|runtime)"),
     ("orchestration", r"orchestrat|workflow",
      r"(?:develop|build|implement|maintain|orchestrat).{0,100}(?:airflow|workflow|step function)|(?:airflow|step function).{0,100}(?:dependenc|schedule|workflow)"),
