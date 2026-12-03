@@ -239,3 +239,44 @@ def test_junior_audit_discloses_unsupported_jd_requirements(junior_workspace):
     assert "source_supported_requirements" in r
     assert "unsupported_jd_requirements" in r
     assert r["note"].startswith("Internal ATS estimate")
+
+
+def test_real_shared_wrapper_selects_junior_pipeline(junior_workspace, monkeypatch):
+    """Exercise production shared report/manifest path without billing an LLM."""
+    import json
+    from app import manual_job_links
+    from app import junior_shared_pipeline
+
+    junior.set_master_docx(master_docx())
+    row = junior.add_description(junior.JuniorDescription(description=JD, company="Example"))
+    called = []
+
+    def fake_generate(item, master_blob):
+        called.append((item["key"], len(master_blob)))
+        folder = junior.ARTIFACT_DIR / item["key"] / "r1"
+        folder.mkdir(parents=True, exist_ok=True)
+        docx = folder / "tailored.docx"
+        pdf = folder / "tailored.pdf"
+        docx.write_bytes(master_blob)
+        pdf.write_bytes(b"%PDF" + b"dummy" * 60)
+        return str(docx), str(pdf), 1, 2
+
+    monkeypatch.setattr(junior, "_make_resume", fake_generate)
+    raw = {
+        "external_id": row["key"], "company": row["company"],
+        "title": row["title"], "description": JD, "source": "pasted_jd",
+        "application_route": "PASTED_JD", "resume_profile": "junior_data_engineer",
+        "master_sha256": row["master_sha256"],
+        "description_complete": True, "description_usable": True,
+        "tailoring_mode": "FULL_JD", "posting_verified": False,
+    }
+    result = manual_job_links.run_shared_resume_pipeline(
+        raw, artifact_dir=junior.ARTIFACT_DIR,
+        work_dir=junior.JUNIOR_DIR / "shared_work")
+    assert result["next_action"] == "READY_TO_APPLY"
+    assert result["ats_audit"]["target"] == 95
+    assert result["resume_tailoring_policy"]["same_pipeline_stages_as_pasted_jd"]
+    assert result["artifact_validation"]["page_count"] == 2
+    assert len(called) == 1 and called[0][0] == row["key"]
+    assert Path(result["resume_path"]).is_file()
+    assert Path(result["pdf_path"]).is_file()
