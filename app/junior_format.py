@@ -48,8 +48,8 @@ def _font(run, pt, *, bold=None, color=None):
 
 
 def _replace_runs(paragraph, segments, pt, color=None):
-    for run in paragraph.runs:
-        run.text = ""
+    # Remove stale zero-length runs; leave the paragraph's pPr/style intact.
+    paragraph.clear()
     for value, emphasized in segments:
         if value:
             _font(paragraph.add_run(value), pt, bold=emphasized, color=color)
@@ -80,7 +80,7 @@ def _format_header(p, value, cfg, *, education=False):
         # dates in place rather than inventing or dropping history.
         return False
     left, _, dates = match.groups()
-    for r in p.runs: r.text=""
+    p.clear()
     from docx.enum.text import WD_TAB_ALIGNMENT
     p.paragraph_format.tab_stops.add_tab_stop(Inches(cfg.get("right_tab_in",7.45)),
                                               WD_TAB_ALIGNMENT.RIGHT)

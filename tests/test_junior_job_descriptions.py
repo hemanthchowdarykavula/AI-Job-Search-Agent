@@ -110,9 +110,14 @@ def test_generation_changes_only_allowed_paragraphs(junior_workspace, monkeypatc
     monkeypatch.setattr(junior, "validate_junior_format", lambda _: {"passed": True, "reasons": []})
 
     class PdfStub:
-        pages = [type("Page", (), {"extract_text": lambda self: (
-            "Junior Resume Applicant\n" + "Python SQL resume " * 35
-        )})()]
+        pages = [
+            type("Page", (), {"extract_text": lambda self: (
+                "Junior Resume Applicant\n" + "Python SQL resume " * 35
+            )})(),
+            type("Page", (), {"extract_text": lambda self: (
+                "Projects and education " * 18
+            )})(),
+        ]
     monkeypatch.setattr(junior, "PdfReader", lambda _: PdfStub())
     done = junior.process_description(submitted["key"])
     assert done["status"] == "RESUME_READY"
