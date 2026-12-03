@@ -24,25 +24,45 @@ SKILL_PREFIXES = ("Programming Languages:", "Cloud Platforms:", "Big Data & Stre
     "Technologies:")
 
 
+EXPERIENCE_HEADINGS = (
+    "Fidelity Investments |", "Mastercard |", "Arshil Digital Private Limited |",
+)
+ROLE_HEADINGS = ("Data Engineer", "Data Engineer Intern", "Junior Developer Intern")
+PROJECT_HEADINGS = (" | GitHub", " | Live Site")
+
+
+def _is_structural_line(value):
+    return (
+        value in HEADINGS
+        or value.startswith(EXPERIENCE_HEADINGS)
+        or value in ROLE_HEADINGS
+        or any(label in value for label in PROJECT_HEADINGS)
+        or value.startswith(SKILL_PREFIXES)
+        or value.startswith("•")
+        or value.startswith(("Master of Science", "Bachelor of Technology"))
+        or value.startswith(("Rowan University", "RVR & JC College"))
+    )
+
+
 def _logical_lines(text):
+    """Reassemble wrapped PDF text WITHOUT merging company/project headings.
+
+    A prior version treated every line following a bullet as a continuation,
+    swallowing Mastercard, Arshil Digital and some project headings. Preserve
+    these boundaries before any junior AI tailoring occurs.
+    """
     raw = [x.strip() for x in text.splitlines()]
     result = []
     for value in raw:
         if not value or value.startswith("<PARSED TEXT"):
             continue
-        if value in HEADINGS or value.startswith("•") or value.startswith(SKILL_PREFIXES):
-            result.append(value)
-            continue
-        if not result:
+        if not result or _is_structural_line(value):
             result.append(value)
             continue
         previous = result[-1]
-        if previous in HEADINGS or previous.startswith("•") and value.startswith("Technologies:"):
-            result.append(value)
-        elif previous.startswith("•") and not (
-            value.endswith(" | GitHub") or value.endswith(" | Live Site")):
+        if previous.startswith("•"):
             result[-1] = previous + " " + value
-        elif previous.startswith(SKILL_PREFIXES) and not value.startswith(SKILL_PREFIXES):
+        elif previous.startswith(SKILL_PREFIXES):
             result[-1] = previous + " " + value
         elif (previous.startswith("Data Engineer with hands-on") or
               (len(previous) > 95 and not previous.endswith("."))) and (

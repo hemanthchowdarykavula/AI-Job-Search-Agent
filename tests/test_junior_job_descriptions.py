@@ -371,3 +371,80 @@ def test_junior_restart_requeues_interrupted_jobs(junior_workspace, monkeypatch)
     monkeypatch.setattr(junior.threading, "Thread", ImmediateThread)
     junior.recover_interrupted()
     assert row["key"] in keys
+
+
+def test_pdf_seed_preserves_distinct_employers_and_project_titles():
+    from app.junior_seed import from_pdf_text
+    text = (
+        "Hemanth Chowdary Kavula\nData Engineer\n"
+        "PROFESSIONAL SUMMARY\n"
+        "Data Engineer with hands-on experience supporting ETL processes and SQL reports.\n"
+        "TECHNICAL SKILLS\nProgramming Languages: Python, SQL\n"
+        "PROFESSIONAL EXPERIENCE\n"
+        "Fidelity Investments | Jersey City, NJ Jan 2026 – Present\nData Engineer\n"
+        "• Built PySpark datasets for downstream analytics and reporting.\n"
+        "Mastercard | San Francisco, CA May 2025 – Sep 2025\nData Engineer Intern\n"
+        "• Created SQL queries for reporting and quality validation.\n"
+        "Arshil Digital Private Limited | Hyderabad, India April 2023 – Nov 2023\n"
+        "Junior Developer Intern\n"
+        "• Automated routine file processing with Python.\n"
+        "PROJECTS\n"
+        "Customer Lifetime Value (CLV) & Churn Prediction | GitHub\n"
+        "• Developed a MySQL star schema.\n"
+        "Technologies: Python, MySQL, SQL\n"
+        "Pizza Sales Analysis | GitHub\n"
+        "• Used window functions to analyze trends.\n"
+        "Technologies: MySQL, SQL, CTEs\n"
+        "Personal Portfolio Website | GitHub | Live Site\n"
+        "• Built a responsive portfolio.\n"
+        "Technologies: React, JavaScript\n"
+        "EDUCATION\nMaster of Science in Computer Science\nRowan University\n"
+    )
+    doc = Document(io.BytesIO(from_pdf_text(text)))
+    lines = [p.text for p in doc.paragraphs]
+    assert any(x.startswith("Mastercard |") for x in lines)
+    assert any(x.startswith("Arshil Digital Private Limited |") for x in lines)
+    assert any(x.startswith("Pizza Sales Analysis | GitHub") for x in lines)
+    assert any(x.startswith("Personal Portfolio Website | GitHub") for x in lines)
+    assert all("Mastercard |" not in p.text and "Arshil Digital" not in p.text
+               for p in doc.paragraphs
+               if "list" in (p.style.name or "").lower())
+    assert all("Pizza Sales Analysis" not in line and "Personal Portfolio Website" not in line
+               for line in lines if line.startswith("Technologies:"))
+
+
+def test_repair_corrupted_pdf_base_without_requesting_resume_again(junior_workspace, monkeypatch):
+    from app.junior_seed import from_pdf_text
+    monkeypatch.setenv("JUNIOR_BASE_RESUME_TEXT",
+        "Hemanth Chowdary Kavula\nData Engineer\n"
+        "PROFESSIONAL SUMMARY\n"
+        "Data Engineer with hands-on experience building SQL reports and Python jobs.\n"
+        "TECHNICAL SKILLS\nProgramming Languages: Python, SQL\n"
+        "PROFESSIONAL EXPERIENCE\nFidelity Investments | NJ Jan 2026\n"
+        "Data Engineer\n• Built data pipelines using PySpark.\n"
+        "Mastercard | CA May 2025\nData Engineer Intern\n"
+        "• Developed SQL data transformations.\n"
+        "Arshil Digital Private Limited | India Nov 2023\n"
+        "Junior Developer Intern\n• Maintained Python applications.\n"
+        "PROJECTS\nPizza Sales Analysis | GitHub\n"
+        "• Built SQL reports.\nTechnologies: Python, SQL\n"
+        "EDUCATION\nMaster of Science in Computer Science\nRowan University\n"
+    )
+    # Emulate the v1 output with an employer heading swallowed by a bullet.
+    damaged = Document()
+    damaged.add_paragraph("Hemanth Chowdary Kavula")
+    damaged.add_paragraph("Data Engineer")
+    damaged.add_paragraph("PROFESSIONAL SUMMARY")
+    damaged.add_paragraph("Fidelity Investments")
+    damaged.add_paragraph("Built pipelines. Mastercard | CA May 2025", style="List Bullet")
+    damaged.add_paragraph("Technologies: Python, SQL Pizza Sales Analysis | GitHub")
+    junior.MASTER_PATH.parent.mkdir(parents=True, exist_ok=True)
+    damaged.save(junior.MASTER_PATH)
+    old_hash = junior._master_hash.__globals__["hashlib"].sha256(
+        junior.MASTER_PATH.read_bytes()).hexdigest()
+    junior._ensure_master()
+    assert junior._master_hash() != old_hash
+    assert (junior_workspace / "master_before_pdf_parser_repair.docx").exists()
+    repaired = Document(junior.MASTER_PATH)
+    assert any(p.text.startswith("Mastercard |") for p in repaired.paragraphs)
+    assert not junior._is_corrupted_pdf_reconstruction(junior.MASTER_PATH)

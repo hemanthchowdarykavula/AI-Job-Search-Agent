@@ -70,16 +70,38 @@ def _save(value):
     _atomic_write(STATE_FILE, json.dumps(value, indent=2).encode("utf-8"))
 
 
+def _is_corrupted_pdf_reconstruction(path: Path) -> bool:
+    """Detect the known v1 PDF parser bug without replacing a valid base."""
+    try:
+        doc = Document(str(path))
+        rows = [p.text.strip() for p in doc.paragraphs]
+        incorrect_bullet = any(
+            ("list" in (p.style.name or "").lower() or p.text.lstrip().startswith(("•", "●")))
+            and any(company in p.text for company in ("Mastercard |", "Arshil Digital Private Limited |"))
+            for p in doc.paragraphs
+        )
+        incorrect_project = any(
+            p.text.strip().startswith("Technologies:")
+            and any(name in p.text for name in ("Pizza Sales Analysis | GitHub", "Personal Portfolio Website | GitHub"))
+            for p in doc.paragraphs
+        )
+        return incorrect_bullet or incorrect_project
+    except (OSError, ValueError):
+        return False
+
+
 def _ensure_master():
-    # Default to the user's saved Dec 3 PDF-derived base; never overwrite a
-    # separately uploaded junior DOCX already present on the Railway volume.
-    if MASTER_PATH.is_file():
-        return
+    # Keep a valid junior DOCX untouched; repair only the known corrupted
+    # PDF-derived baseline that incorrectly merged company/project headings.
     with LOCK:
-        if MASTER_PATH.is_file():
+        if MASTER_PATH.is_file() and not _is_corrupted_pdf_reconstruction(MASTER_PATH):
             return
         seeded = seed_default_master()
         if seeded:
+            if MASTER_PATH.is_file():
+                backup = JUNIOR_DIR / "master_before_pdf_parser_repair.docx"
+                if not backup.is_file():
+                    _atomic_write(backup, MASTER_PATH.read_bytes())
             _atomic_write(MASTER_PATH, seeded)
 
 
@@ -361,8 +383,26 @@ def process_description(key):
             _ensure_master()
             actual_sha = _master_hash()
         try:
-            if not actual_sha or actual_sha != row["master_sha256"]:
-                raise RuntimeError("Junior master resume has changed. Submit the job description again with the current resume.")
+            if not actual_sha:
+                raise RuntimeError("Junior base resume could not be reconstructed from the saved source.")
+            if actual_sha != row["master_sha256"]:
+                backup = JUNIOR_DIR / "master_before_pdf_parser_repair.docx"
+                # Keep existing pasted JDs usable after repairing the known v1
+                # PDF conversion: migrate only if the submitted hash exactly
+                # matches the archived original. Other base changes still fail.
+                old_sha = (hashlib.sha256(backup.read_bytes()).hexdigest()
+                           if backup.is_file() else None)
+                if old_sha == row["master_sha256"]:
+                    row["master_sha256"] = actual_sha
+                    row["base_resume_parser_repaired"] = True
+                    with LOCK:
+                        current_state = _state()
+                        if key in current_state["jobs"]:
+                            current_state["jobs"][key]["master_sha256"] = actual_sha
+                            current_state["jobs"][key]["base_resume_parser_repaired"] = True
+                            _save(current_state)
+                else:
+                    raise RuntimeError("Junior master resume has changed and the JD must be refreshed.")
             raw = {
                 "external_id": key,
                 "company_key": row["company"],
