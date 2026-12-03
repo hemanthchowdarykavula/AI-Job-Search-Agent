@@ -1308,6 +1308,7 @@ textarea:focus{border-color:#4b8bf0;box-shadow:0 0 0 3px rgba(75,139,240,.13)}
       <a href="/">⌂ <span>Job Discovery</span></a>
       <a class="active" href="/manual-links">🔗 <span>Manual Job Links</span></a>
       <a href="/pasted-jds">📝 <span>Paste Job Description</span></a>
+      <a href="/junior-data-engineer">🎓 <span>Junior Data Engineer</span></a>
     </nav>
   </aside>
   <main class="main">

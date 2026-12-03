@@ -1,0 +1,136 @@
+"""Junior Data Engineer is an isolated fourth resume path, not a senior-profile alias."""
+import io
+from pathlib import Path
+
+import pytest
+from docx import Document
+from fastapi import HTTPException
+
+from app import junior_job_descriptions as junior
+
+
+@pytest.fixture
+def junior_workspace(monkeypatch, tmp_path):
+    root = tmp_path / "junior_data_engineer"
+    monkeypatch.setattr(junior, "JUNIOR_DIR", root)
+    monkeypatch.setattr(junior, "MASTER_PATH", root / "master.docx")
+    monkeypatch.setattr(junior, "STATE_FILE", root / "jobs.json")
+    monkeypatch.setattr(junior, "ARTIFACT_DIR", root / "resumes")
+    return root
+
+
+def master_docx(summary="Python and SQL for building reliable data pipelines and reporting workflows."):
+    doc = Document()
+    doc.add_paragraph("Junior Resume Applicant")
+    doc.add_paragraph("applicant@example.com")
+    doc.add_paragraph("PROFESSIONAL SUMMARY")
+    doc.add_paragraph(summary)
+    doc.add_paragraph("TECHNICAL SKILLS")
+    doc.add_paragraph("Python, SQL, Spark")
+    doc.add_paragraph("PROFESSIONAL EXPERIENCE")
+    doc.add_paragraph("Internship — Example Employer")
+    doc.add_paragraph("May 2025 – August 2025")
+    doc.add_paragraph("Implemented SQL transformations for reporting pipelines.", style="List Bullet")
+    doc.add_paragraph("EDUCATION")
+    doc.add_paragraph("Master of Science in Computer Science")
+    output = io.BytesIO()
+    doc.save(output)
+    return output.getvalue()
+
+
+JD = ("Junior Data Engineer: Python and SQL development, basic ETL, "
+      "relational database queries, data cleaning, collaborating with the "
+      "engineering team and writing documentation for reporting pipelines.")
+
+
+def test_junior_master_is_private_and_does_not_replace_senior(junior_workspace):
+    from app.master_resume import MASTER_RESUME_PATH
+    original = MASTER_RESUME_PATH.read_bytes()
+    result = junior.set_master_docx(master_docx())
+    assert result["configured"] and result["paragraph_count"] >= 5
+    assert junior.MASTER_PATH.is_file()
+    assert MASTER_RESUME_PATH.read_bytes() == original
+    assert junior.get_profile()["configured"] is True
+
+
+def test_invalid_master_is_rejected(junior_workspace):
+    with pytest.raises(ValueError):
+        junior.set_master_docx(b"%PDF-1.4")
+    with pytest.raises(ValueError):
+        junior.set_master_docx(b"PKnot_a_real_docx")
+
+
+def test_jd_job_separated_by_uploaded_master_hash(junior_workspace):
+    junior.set_master_docx(master_docx())
+    first = junior.add_description(junior.JuniorDescription(description=JD, company="Example"))
+    second = junior.add_description(junior.JuniorDescription(description=JD, company="Example"))
+    assert first["key"] == second["key"]
+    assert first["posting_verified"] is False
+    assert first["tailoring_profile"] == "junior_data_engineer"
+    assert not first["resume_url"]
+    assert len(junior.list_jobs()["jobs"]) == 1
+    junior.set_master_docx(master_docx("SQL and Python used to support reproducible data validation and dashboards."))
+    another = junior.add_description(junior.JuniorDescription(description=JD, company="Example"))
+    assert first["key"] != another["key"]
+    assert len(junior.list_jobs()["jobs"]) == 2
+
+
+def test_only_prose_and_bullets_editable(junior_workspace):
+    original = Document(io.BytesIO(master_docx()))
+    edits = junior._editable_paragraphs(original)
+    texts = dict(edits)
+    assert any("reporting workflows" in line for line in texts.values())
+    assert any("SQL transformations" in line for line in texts.values())
+    assert not any("Example Employer" in line for line in texts.values())
+    assert not any("May 2025" in line for line in texts.values())
+    assert not any("Master of Science" in line for line in texts.values())
+
+
+def test_generation_changes_only_allowed_paragraphs(junior_workspace, monkeypatch):
+    junior.set_master_docx(master_docx())
+    submitted = junior.add_description(junior.JuniorDescription(description=JD))
+    source = Document(junior.MASTER_PATH)
+    source_paragraphs = [p.text for p in source.paragraphs]
+    permitted = junior._editable_paragraphs(source)
+    idx = next(i for i, text in permitted if "SQL transformations" in text)
+
+    def mock_edits(jd, original, selected):
+        return [
+            {"index": idx, "text": "Implemented SQL data transformations for reporting pipelines."},
+            {"index": idx, "text": "Invented 800 cloud platforms and 99 patents."},
+            {"index": 0, "text": "Change the candidate's name"},
+        ]
+
+    monkeypatch.setattr(junior, "_openai_edits", mock_edits)
+    monkeypatch.setattr(junior, "_find_office", lambda: "/mock/soffice")
+    def convert(docx, pdf):
+        Path(pdf).write_bytes(b"%PDF-1.4\n%%EOF")
+        return True, "ok"
+    monkeypatch.setattr(junior, "_native_convert", convert)
+
+    class PdfStub:
+        pages = [type("Page", (), {"extract_text": lambda self: (
+            "Junior Resume Applicant\n" + "Python SQL resume " * 35
+        )})()]
+    monkeypatch.setattr(junior, "PdfReader", lambda _: PdfStub())
+    done = junior.process_description(submitted["key"])
+    assert done["status"] == "RESUME_READY"
+    assert done["next_action"] == "READY_TO_REVIEW"
+    assert done["resume_url"] and done["docx_url"]
+    rendered = Document(junior._state()["jobs"][submitted["key"]]["resume_path"])
+    after = [p.text for p in rendered.paragraphs]
+    assert after[idx] == "Implemented SQL data transformations for reporting pipelines."
+    for i, before in enumerate(source_paragraphs):
+        if i != idx:
+            assert after[i] == before
+
+
+def test_junior_routes_and_all_four_dashboard_navigation():
+    from app.dashboard import app
+    routes = {route.path for route in app.routes}
+    assert {"/junior-data-engineer", "/api/junior-jds", "/api/junior-jds/profile",
+            "/junior-resume/{key}/{kind}"} <= routes
+    assert "Junior Data Engineer" in junior.PAGE
+    root = Path(__file__).resolve().parents[1]
+    for name in ("dashboard.py", "manual_job_links.py", "pasted_job_descriptions.py"):
+        assert "/junior-data-engineer" in (root / "app" / name).read_text(encoding="utf-8")
