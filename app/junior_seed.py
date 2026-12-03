@@ -15,6 +15,7 @@ from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Inches, Pt, RGBColor
 from app.junior_format import apply_junior_format
+from app.junior_links import restore_junior_links
 
 SEED_TEXT_PATH = Path(__file__).resolve().parents[1] / "data" / "junior_base_resume.txt"
 HEADINGS = {"PROFESSIONAL SUMMARY", "TECHNICAL SKILLS", "PROFESSIONAL EXPERIENCE",
@@ -144,41 +145,12 @@ def from_pdf_text(text: str) -> bytes:
             for r in p.runs:
                 r.bold = True
         p.paragraph_format.keep_together = True
-    # The reference has an Environment footer under each employer. Build the
-    # footer exclusively from terms actually present in that junior employer's
-    # original bullets; NEVER borrow technology claims from the senior PDF.
-    from app.junior_format import TECH_TERMS
-    job_headers = [
-        (i, p.text.strip()) for i, p in enumerate(doc.paragraphs)
-        if p.text.strip().startswith(EXPERIENCE_HEADINGS)
-    ]
-    project_index = next((i for i, p in enumerate(doc.paragraphs)
-                          if p.text.strip() == "PROJECTS"), len(doc.paragraphs))
-    if len(job_headers) == 3:
-        for position in range(len(job_headers) - 1, -1, -1):
-            start = job_headers[position][0]
-            end = job_headers[position+1][0] if position+1 < len(job_headers) else project_index
-            bullet_text = " ".join(
-                p.text for p in doc.paragraphs[start+1:end]
-                if "list" in (p.style.name or "").lower()
-                or p.text.strip().startswith(("•", "●"))
-            )
-            # Build the terms from this experience only, preserve source order
-            # where it matters and dedupe. Unknown terms are not added.
-            found = []
-            for term in TECH_TERMS:
-                if re.search(r"(?<![A-Za-z0-9])" + re.escape(term)
-                             + r"(?![A-Za-z0-9])", bullet_text, re.I):
-                    if term not in found:
-                        found.append(term)
-            # The source-derived keywords, not the senior resume, populate
-            # the visual Environment line.
-            if found:
-                doc.paragraphs[end].insert_paragraph_before(
-                    "Environment: " + ", ".join(found[:15])
-                )
+    # The source junior resume has no Environment footer. Do not synthesize
+    # an Environment line from any source or from the reference PDF.
     # Match the pasted-JD PDF's typography only. All wording remains junior.
     apply_junior_format(doc)
+    # Restores hyperlinks exclusively from the source junior PDF annotations.
+    restore_junior_links(doc)
     output = io.BytesIO()
     doc.save(output)
     return output.getvalue()

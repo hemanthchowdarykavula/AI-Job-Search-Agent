@@ -15,7 +15,7 @@ from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
 
 FORMAT_PATH = Path(__file__).resolve().parents[1] / "data" / "master_word_format.json"
-STYLE_MARKER = "junior_reference_pdf_style_v3"
+STYLE_MARKER = "junior_reference_pdf_style_v4_source_links_no_environment"
 HEADING_NAMES = {"PROFESSIONAL SUMMARY", "TECHNICAL SKILLS", "PROFESSIONAL EXPERIENCE",
                  "PROJECTS", "EDUCATION", "PUBLICATIONS", "CERTIFICATIONS"}
 EMPLOYER_PREFIXES = ("Fidelity Investments |", "Mastercard |", "Arshil Digital Private Limited |")
@@ -154,11 +154,6 @@ def apply_junior_format(doc, *, update_document_marker=True):
             pf.first_line_indent=Inches(-.18)
             pf.space_after=Pt(1.5)
             _replace_runs(p,_emphasize(value,3),9.05)
-        elif value.startswith("Environment:"):
-            label,rest=value.split(":",1)
-            pf.space_before=Pt(0)
-            pf.space_after=Pt(4)
-            _replace_runs(p,[(label+":",True),(rest,False)],8.9)
         elif section=="PROFESSIONAL SUMMARY":
             p.alignment=WD_ALIGN_PARAGRAPH.JUSTIFY
             pf.space_after=Pt(2)
@@ -207,9 +202,9 @@ def validate_junior_format(docx_path):
         elif not rows[0]._p.xpath("./w:pPr/w:pBdr/w:bottom"):
             reasons.append("missing blue rule under "+name)
     employers=[row for row in p if row.text.startswith(EMPLOYER_PREFIXES)]
-    env=[row for row in p if row.text.startswith("Environment:")]
+    env=[row for row in p if row.text.strip().startswith("Environment:")]
     if len(employers)!=3: reasons.append("three distinct junior employer headings required")
-    if len(env)!=3: reasons.append("an Environment footer is required for each employer")
+    if env: reasons.append("Environment footer is not allowed in the junior format")
     if not all("\t" in row.text for row in employers): reasons.append("employer dates not right-aligned")
     if not any(run.bold for row in p for run in row.runs if len(run.text)>3):
         reasons.append("selective bold highlighting missing")

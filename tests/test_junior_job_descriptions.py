@@ -493,7 +493,7 @@ def test_junior_shared_word_format_and_company_filename(junior_workspace, monkey
     assert doc.paragraphs[1].alignment==WD_ALIGN_PARAGRAPH.CENTER
     assert doc.paragraphs[2].alignment==WD_ALIGN_PARAGRAPH.CENTER
     assert doc.paragraphs[0].runs[0].font.size.pt==15
-    assert sum(p.text.startswith("Environment:") for p in doc.paragraphs)==3
+    assert not any(p.text.startswith("Environment:") for p in doc.paragraphs)
     assert any(p._p.xpath("./w:pPr/w:pBdr/w:bottom") for p in doc.paragraphs
                if p.text=="PROFESSIONAL EXPERIENCE")
     # The reference PDF is layout-only: no senior Cigna/Target experience.
@@ -590,3 +590,62 @@ def test_v2_junior_generated_style_is_migrated_without_losing_saved_jd(junior_wo
     assert state["master_sha256"]==junior._master_hash()
     assert state["base_resume_parser_repaired"]
     assert Document(junior.MASTER_PATH).core_properties.keywords==STYLE_MARKER
+
+
+def test_source_pdf_links_are_clickable_without_environment_footers(monkeypatch, tmp_path):
+    """Source-junior URLs, not senior reference URLs, are PDF export inputs."""
+    import io, json
+    from docx import Document
+    from app.junior_seed import from_pdf_text
+    from app.junior_links import inspect_hyperlink_relationships
+    source=(
+        "Hemanth Chowdary Kavula\nData Engineer\n"
+        "person@example.test | linkedin.com/in/realjunior | mysite.example\n"
+        "PROFESSIONAL SUMMARY\n"
+        "Data Engineer using Python and SQL for reporting and data workflows.\n"
+        "TECHNICAL SKILLS\nProgramming Languages: Python, SQL\n"
+        "PROFESSIONAL EXPERIENCE\n"
+        "Fidelity Investments | NJ          Jan 2026 – Present\nData Engineer\n"
+        "• Built Python and SQL pipelines for internal reports.\n"
+        "Mastercard | CA          May 2025 – Sep 2025\nData Engineer Intern\n"
+        "• Supported SQL reporting work and Python validation scripts.\n"
+        "Arshil Digital Private Limited | India          April 2023 – Nov 2023\n"
+        "Junior Developer Intern\n• Wrote Python scripts for data cleaning.\n"
+        "PROJECTS\n"
+        "Customer Lifetime Value (CLV) & Churn Prediction | GitHub\n"
+        "• Built a SQL star schema.\nTechnologies: Python, SQL\n"
+        "Pizza Sales Analysis | GitHub\n"
+        "• Developed SQL queries.\nTechnologies: SQL\n"
+        "Personal Portfolio Website | GitHub | Live Site\n"
+        "• Built a web portfolio.\nTechnologies: JavaScript\n"
+        "EDUCATION\nMaster of Science in Computer Science\nRowan University\n"
+        "PUBLICATIONS\nAge and Gender Prediction using Gated Residual Attention Network | View Publication\n"
+        "CERTIFICATIONS\nSQL (Advanced) Skill Certification — HackerRank | Verify\n"
+        "AWS Academy Cloud Foundations — AWS Academy | Verify\n"
+        "Foundations: Data, Data, Everywhere — Google / Coursera | Verify\n"
+    )
+    # The displayed profile labels must come from the source resume.
+    monkeypatch.setenv("JUNIOR_BASE_RESUME_LINKS_JSON",json.dumps({
+        "email":"mailto:person@example.test",
+        "linkedin":"https://linkedin.example.com/in/realjunior",
+        "website":"https://mysite.example/",
+        "clv_github":"https://github.com/test-user/clv",
+        "pizza_github":"https://github.com/test-user/pizza",
+        "portfolio_github":"https://github.com/test-user/portfolio",
+        "portfolio_live":"https://mysite.example/",
+        "publication":"https://ieeexplore.ieee.org/document/10169205",
+        "cert_sql":"https://mysite.example/certificates/sql.pdf",
+        "cert_aws":"https://mysite.example/certificates/aws.pdf",
+        "cert_coursera":"https://mysite.example/certificates/coursera.pdf",
+    }))
+    doc=Document(io.BytesIO(from_pdf_text(source)))
+    output=tmp_path/"junior.docx"
+    doc.save(output)
+    status=inspect_hyperlink_relationships(output)
+    assert status["count"]>=7
+    assert status["has_projects"]
+    assert status["has_certifications"]
+    visible="\n".join(p.text for p in doc.paragraphs)
+    assert "Environment:" not in visible
+    assert "Cigna Healthcare" not in visible and "Target Corporation" not in visible
+    assert "Pizza Sales Analysis" in visible

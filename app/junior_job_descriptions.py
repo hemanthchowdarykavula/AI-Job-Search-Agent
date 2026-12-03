@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 from pypdf import PdfReader
 
 from app.junior_seed import seed_default_master
+from app.junior_links import restore_junior_links, get_link_config, inspect_hyperlink_relationships
 from app.junior_format import STYLE_MARKER, _style, _emphasize, validate_junior_format
 from app.reference_resume_formatter import canonical_resume_title
 from app.resume_generator import clean_company_name, safe_name
@@ -434,7 +435,14 @@ def _make_resume(row, master_blob):
         + safe_name(canonical_resume_title(row.get("title") or "Junior Data Engineer"))
     )
     docx_path = target / (stem + ".docx")
+    # Ensure that the source junior PDF's real GitHub, certification and
+    # publication URLs survive any text edits. Never use the senior PDF links.
+    restore_junior_links(original)
     original.save(docx_path)
+    if get_link_config() and any(" | GitHub" in value for value in texts):
+        linked = inspect_hyperlink_relationships(docx_path)
+        if not linked["has_projects"]:
+            raise RuntimeError("Junior resume project links were not embedded as clickable links.")
     format_check = validate_junior_format(docx_path)
     if not format_check["passed"]:
         raise RuntimeError("Junior resume differs from approved Paste JD Word format: "
