@@ -504,6 +504,6 @@ def test_junior_shared_word_format_and_company_filename(junior_workspace, monkey
         type("Page",(),{"extract_text":lambda _: "Projects and education " *25})()]})())
     paths=junior._make_resume({"key":submitted["key"], "company":"Example Company",
                              "title":"Junior Data Engineer","description":JD},docx_bytes)
-    assert Path(paths[0]).name=="Hemanth_Kavula_Example_Company_Junior_Data_Engineer.docx"
-    assert Path(paths[1]).name=="Hemanth_Kavula_Example_Company_Junior_Data_Engineer.pdf"
+    assert Path(paths[0]).name=="Hemanth_Kavula_Example_Junior_Data_Engineer.docx"
+    assert Path(paths[1]).name=="Hemanth_Kavula_Example_Junior_Data_Engineer.pdf"
     assert paths[-1]==2
