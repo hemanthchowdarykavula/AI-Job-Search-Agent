@@ -765,6 +765,22 @@ PAGE = (
 )
 
 
+# Add the measured ATS outcome to the junior-only card; the senior
+# Paste Job Description layout and behavior stay unchanged.
+PAGE = PAGE.replace(
+    "     (r.error?'<div class=\"meta warn\">'+escapeHtml(r.error)+'</div>':'')+",
+    """     (r.ats_audit && typeof r.ats_audit.internal_ats_score==='number'
+        ?'<div class="meta">Estimated ATS '+r.ats_audit.internal_ats_score+
+          '/100 · Target 95/100'+
+          (r.ats_audit.target_reached?' · Target reached':' · Target not reached')+'</div>'
+        :'')+
+     (r.ats_audit && Array.isArray(r.ats_audit.remaining_gaps) && r.ats_audit.remaining_gaps.length
+        ?'<div class="meta">JD gaps: '+escapeHtml(r.ats_audit.remaining_gaps.slice(0,5).join(', '))+'</div>'
+        :'')+
+     (r.error?'<div class="meta warn">'+escapeHtml(r.error)+'</div>':'')+"""
+)
+
+
 @router.get("/junior-data-engineer", response_class=HTMLResponse)
 def page():
     return HTMLResponse(PAGE)

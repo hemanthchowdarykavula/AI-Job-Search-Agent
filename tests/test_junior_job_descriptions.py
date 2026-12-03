@@ -797,3 +797,15 @@ def test_evidence_matrix_reports_only_real_underemphasis(tmp_path):
     matrix=evidence_matrix("Python cloud pipeline development and SQL transformations",src,out)
     assert "sql_transformations" in matrix["supported_experience_underemphasized"]
     assert "cloud_etl" not in matrix["supported_experience_underemphasized"]
+
+
+def test_junior_dashboard_shows_estimated_ats_and_evidence_gaps():
+    from app.junior_job_descriptions import PAGE
+    from app.pasted_job_descriptions import PAGE as senior
+    assert "Estimated ATS " in PAGE
+    assert "Target 95/100" in PAGE
+    assert "Target not reached" in PAGE
+    assert "JD gaps: " in PAGE
+    assert "Estimated ATS " not in senior
+    assert "/api/junior-jds" in PAGE
+    assert "/api/pasted-jds" not in PAGE
