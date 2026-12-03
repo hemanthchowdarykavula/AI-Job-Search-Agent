@@ -89,6 +89,12 @@ def audit_junior_resume(job, master_path, resume_path, *, pdf_page_count=None):
     # the estimate rather than being silently excluded to manufacture 95%.
     coverage = 100.0 * len(present) / len(required) if required else 0.0
     supported_coverage = 100.0 * len(present) / len(supported) if supported else 100.0
+    # Even with flawless editing, evidence-limited JD coverage cannot exceed
+    # this upper bound. Report it rather than claim 95 for missing experience.
+    source_evidence_ceiling = round(
+        0.65 * (100.0 * len(supported) / len(required) if required else 0.0)
+        + 35.0
+    )
     title = str(job.get("title") or "Junior Data Engineer")
     title_words = [w for w in re.findall(r"[A-Za-z]+", title) if w.lower() not in {"junior", "entry", "level", "i", "ii"}]
     title_alignment = 100 if all(re.search(r"\b" + re.escape(w) + r"\b", result_text, re.I) for w in title_words) else 65
@@ -112,6 +118,8 @@ def audit_junior_resume(job, master_path, resume_path, *, pdf_page_count=None):
         "strict_audit_passed": strict_95,
         "internal_ats_score": score,
         "target": 95,
+        "source_evidence_ceiling_estimate": source_evidence_ceiling,
+        "target_evidence_feasible": source_evidence_ceiling >= 95 and not unsupported,
         "compatibility_score": score,
         "recruiter_fit_score": score,
         "keyword_coverage": round(coverage),

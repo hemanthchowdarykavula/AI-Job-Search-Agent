@@ -244,6 +244,7 @@ def test_junior_audit_discloses_unsupported_jd_requirements(junior_workspace):
     assert r["internal_ats_score"] < 95 or r["unsupported_jd_requirements"]
     assert "source_supported_requirements" in r
     assert "unsupported_jd_requirements" in r
+    assert r["target_evidence_feasible"] is False or r["source_evidence_ceiling_estimate"] >= 95
     assert r["note"].startswith("Internal ATS estimate")
 
 
