@@ -13,13 +13,13 @@ from docx import Document
 # Patterns intentionally require an action/context for high-stakes assertions.
 REQUIREMENTS = (
     ("cloud_etl", r"pipeline|etl|elt|data engineering",
-     r"(?:develop|build|maintain|design|implement|support).{0,85}(?:etl|pipeline|pyspark|data processing)"),
+     r"(?:develop|build|built|maintain|design|implement|support).{0,85}(?:etl|pipeline|pyspark|data processing)"),
     ("sql_transformations", r"\bsql\b|aggregat|transform",
      r"(?:sql|queries|window function|cte).{0,110}(?:transform|aggregat|join|report|validat|model)|(?:transform|aggregat|join).{0,110}(?:sql|queries)"),
     ("warehouse", r"warehous|snowflake|redshift",
      r"(?:develop|build|model|transform|maintain).{0,110}(?:snowflake|redshift|warehous)|(?:snowflake|redshift).{0,110}(?:transform|model|report)"),
     ("dimensional_modeling", r"kimball|dimensional|data model|business intelligence",
-     r"(?:design|build|develop).{0,100}(?:star schema|dimensional|fact table)|(?:star schema|fact table).{0,100}(?:dimension|model)"),
+     r"(?:design|build|built|develop).{0,100}(?:star schema|dimensional|fact table)|(?:star schema|fact table).{0,100}(?:dimension|model)"),
     ("python_automation", r"python|automat",
      r"(?:automate|develop|build|create|wrote).{0,110}(?:python|script)|(?:python|script).{0,110}(?:automat|extract|transform)"),
     ("deployment_automation", r"ci/cd|deployment automat|devops|infrastructure.as.code",

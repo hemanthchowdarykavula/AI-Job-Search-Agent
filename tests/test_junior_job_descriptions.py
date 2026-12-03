@@ -791,7 +791,7 @@ def test_evidence_matrix_reports_only_real_underemphasis(tmp_path):
     src=tmp_path/"source.docx"
     source.save(src)
     result=Document(src)
-    result.paragraphs[7].text="Worked on data reports."
+    result.paragraphs[8].text="Worked on data reports."
     out=tmp_path/"output.docx"
     result.save(out)
     matrix=evidence_matrix("Python cloud pipeline development and SQL transformations",src,out)
