@@ -507,3 +507,28 @@ def test_junior_shared_word_format_and_company_filename(junior_workspace, monkey
     assert Path(paths[0]).name=="Hemanth_Kavula_Example_Junior_Data_Engineer.docx"
     assert Path(paths[1]).name=="Hemanth_Kavula_Example_Junior_Data_Engineer.pdf"
     assert paths[-1]==2
+
+
+def test_ready_old_format_is_queued_for_reformatting_not_lost(junior_workspace):
+    """Existing successful older PDFs must offer Retry without a new JD upload."""
+    from fastapi import BackgroundTasks
+    from app.junior_format import STYLE_MARKER
+    junior.set_master_docx(master_docx())
+    submitted=junior.add_description(junior.JuniorDescription(
+        description=JD,company="Existing Employer",title="Junior Data Engineer"))
+    with junior.LOCK:
+        state=junior._state()
+        row=state["jobs"][submitted["key"]]
+        row["status"]="RESUME_READY"
+        row["resume_path"]="/old/Junior_Data_Engineer_Tailored.docx"
+        row["pdf_path"]="/old/Junior_Data_Engineer_Tailored.pdf"
+        junior._save(state)
+    current=junior.list_jobs()["jobs"][0]
+    assert current["status"]=="HOLD_FORMAT_UPDATE"
+    assert "Click Retry" in current["error"]
+    assert junior._state()["jobs"][submitted["key"]]["description"]==JD
+    actions=BackgroundTasks()
+    result=junior.retry(submitted["key"],actions)
+    assert result["queued"] is True
+    assert junior._state()["jobs"][submitted["key"]]["status"]=="QUEUED"
+    assert junior._state()["jobs"][submitted["key"]]["master_sha256"]==submitted["master_sha256"]

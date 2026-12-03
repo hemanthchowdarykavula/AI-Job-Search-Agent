@@ -156,6 +156,29 @@ class JuniorDescription(BaseModel):
     url: str = Field(default="", max_length=2000)
 
 
+def _flag_outdated_format_results():
+    """Invalidate only old ready artifacts after shared-format upgrades.
+
+    Keep the saved JD, application history and existing files. The dashboard
+    then offers Retry, which regenerates the new layout and employer/title
+    filename without requiring the description or resume to be uploaded again.
+    """
+    with LOCK:
+        state = _state()
+        changed = False
+        for row in state["jobs"].values():
+            if (row.get("status") == "RESUME_READY"
+                    and row.get("format_version") != STYLE_MARKER):
+                row["status"] = "HOLD_FORMAT_UPDATE"
+                row["next_action"] = "HOLD_FORMAT_UPDATE"
+                row["error"] = ("Previous PDF used the old layout and filename. "
+                                "Click Retry to regenerate in the approved Paste JD format.")
+                row["updated_at"] = _now()
+                changed = True
+        if changed:
+            _save(state)
+
+
 def _public(row):
     result = {k: v for k, v in row.items() if k not in {"description", "resume_path", "pdf_path"}}
     result["resume_url"] = "/junior-resume/" + row["key"] + "/pdf" if _artifact(row, "pdf") else None
@@ -419,7 +442,7 @@ def process_description(key):
             row = state["jobs"].get(key)
             if not row:
                 raise HTTPException(404, "Junior job description not found")
-            if row["status"] == "RESUME_READY":
+            if row["status"] == "RESUME_READY" and row.get("format_version") == STYLE_MARKER:
                 return _public(row)
             row.update({"status": "GENERATING_RESUME", "error": None, "updated_at": _now()})
             _save(state)
@@ -477,6 +500,7 @@ def process_description(key):
                 "ats_audit": result.get("ats_audit"),
                 "artifact_validation": result.get("artifact_validation"),
                 "resume_tailoring_policy": result.get("resume_tailoring_policy"),
+                "format_version": STYLE_MARKER if ready else None,
                 "error": None if ready else (result.get("ats_audit") or {}).get("error")
                          or (result.get("artifact_validation") or {}).get("reason")
                          or "Resume did not pass its content and PDF validation gates.",
@@ -500,6 +524,7 @@ def process_description(key):
 @router.on_event("startup")
 def recover_interrupted():
     """Match Paste Job Description: resume interrupted jobs after redeploy."""
+    _flag_outdated_format_results()
     keys = [key for key, row in _state()["jobs"].items()
             if row.get("status") in PROCESSING]
     if keys:
@@ -565,6 +590,7 @@ async def upload_profile(req: Request):
 
 @router.get("/api/junior-jds")
 def list_jobs():
+    _flag_outdated_format_results()
     rows = [_public(x) for x in _state()["jobs"].values()]
     rows.sort(key=lambda r: r.get("created_at", ""), reverse=True)
     return {
@@ -592,6 +618,7 @@ def submit(data: JuniorDescription, background: BackgroundTasks):
 
 @router.post("/api/junior-jds/{key}/retry")
 def retry(key: str, background: BackgroundTasks):
+    _flag_outdated_format_results()
     with LOCK:
         state = _state()
         if key not in state["jobs"]:
