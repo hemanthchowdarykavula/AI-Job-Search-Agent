@@ -1,5 +1,5 @@
 from __future__ import annotations
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import datetime, timezone
 from app.sources.greenhouse import fetch_jobs as greenhouse_jobs
 from app.sources.lever import fetch_jobs as lever_jobs
@@ -36,6 +36,79 @@ from app.ats_resolver import resolve_original_ats
 from app.target_companies import annotate_jobs
 from app.source_reliability import retry_decision
 import json
+import os
+import time
+
+
+def _discovery_deadline():
+    """Leave sufficient time to verify JDs, render resumes and publish results.
+
+    Manual/offline discovery remains unbounded unless a deadline is configured.
+    """
+    try:
+        hard_deadline = float(os.environ.get("JOB_CYCLE_DEADLINE_EPOCH", "0"))
+    except (TypeError, ValueError):
+        hard_deadline = 0
+    try:
+        maximum = max(1.0, float(os.environ.get("JOB_DISCOVERY_MAX_SECONDS", "1500")))
+    except (TypeError, ValueError):
+        maximum = 1500
+    if not hard_deadline:
+        return None
+    # Keep at least 35 minutes for JD verification, resume work, and sync.
+    return min(time.monotonic() + maximum,
+               time.monotonic() + max(0, hard_deadline - time.time() - 2100))
+
+
+def _collect_source_futures(tasks, jobs, errors, health, deadline=None):
+    """Process completed providers first and checkpoint timed-out sources as failures.
+
+    A long-lived Workday/career request must never head-of-line block faster
+    finished providers. Failed/deferred sources retain their old watermarks.
+    """
+    remaining = {future: (source, company) for future, source, company in tasks}
+    processed = 0
+    while remaining:
+        timeout = None if deadline is None else max(0, deadline - time.monotonic())
+        if timeout == 0:
+            break
+        completed, _ = wait(tuple(remaining), timeout=timeout,
+                            return_when=FIRST_COMPLETED)
+        if not completed:
+            break
+        for future in completed:
+            source, company = remaining.pop(future)
+            key = f"{source}:{company or source}"
+            started = datetime.now(timezone.utc).isoformat()
+            try:
+                result = future.result()
+                jobs.extend(result)
+                health[key] = {"source": source, "company": company,
+                               "status": "OK", "jobs_returned": len(result),
+                               "checked_at": started}
+            except Exception as exc:
+                error = {"source": source, "company": company, "error": str(exc)}
+                errors.append(error)
+                health[key] = {"source": source, "company": company,
+                               "status": "ERROR", "jobs_returned": 0,
+                               "error": str(exc), "checked_at": started}
+            processed += 1
+            if processed % 25 == 0:
+                print(f"DISCOVERY_PROGRESS completed={processed}/{len(tasks)} "
+                      f"jobs={len(jobs)} failed={len(errors)}", flush=True)
+    for future, (source, company) in remaining.items():
+        future.cancel()
+        reason = "DISCOVERY_DEADLINE_EXCEEDED"
+        errors.append({"source": source, "company": company, "error": reason})
+        health[f"{source}:{company or source}"] = {
+            "source": source, "company": company, "status": "ERROR",
+            "jobs_returned": 0, "error": reason,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+    print(f"DISCOVERY_COMPLETE completed={processed}/{len(tasks)} "
+          f"deferred={len(remaining)} jobs={len(jobs)} errors={len(errors)}", flush=True)
+    return len(remaining)
+
 
 DIRECT_PROVIDERS=("greenhouse","lever","ashby","smartrecruiters","workday","successfactors","icims","oracle","eightfold","ukg","ultipro","ultipro_ukg","adp_workforce_now","avature","phenom","paylocity","workable","jazzhr","jazzhr_alt","dayforce","cornerstone","jobvite","recruitee","teamtailor","bamboohr","breezyhr","rippling","pinpoint","careerplug","freshteam","jobscore","personio","comeet","neogov","clearcompany","applicantpro","fountain","hirebridge","zoho_recruit","manatal","join","applitrack","hireology","paycor","peopleadmin","isolved","hibob","gohire","hiringthing","homerun","pageup","dover","gem","polymer","hirehive","deel","applicantstack","ceipal","trakstar_hire","recruiting_com","taleo","brassring","paycom","bullhorn","jobdiva","greenhouse_eu","trinet","kula","rival","werecruit","firststage","recruiterbox","talentbrew","radancy","paradox","schooljobs","higheredjobs","talentreef","icims_alt","jobappnetwork","myworkchoice")
 FALLBACK_ATS_PROVIDERS=()
@@ -150,7 +223,12 @@ def discover(config: dict, only_source=None, dice_search_terms=None, registry_pa
         config[provider]=kept
     # Network-bound ATS/company calls are independent. Run them concurrently so a
     # slow Workday tenant cannot serially block every other source in the hourly cycle.
-    with ThreadPoolExecutor(max_workers=10) as pool:
+    discovery_deadline = _discovery_deadline()
+    # Wider I/O pool lets healthy employers finish despite slow site requests.
+    # Deadline-aware shutdown avoids blocking progress on unfinished futures.
+    max_workers = max(1, min(32, int(os.environ.get("JOB_DISCOVERY_WORKERS", "24"))))
+    pool = ThreadPoolExecutor(max_workers=max_workers)
+    try:
         for src in config.get("greenhouse",[]) if only_source in (None,"greenhouse") else []:
             tasks.append((pool.submit(greenhouse_jobs,src["board_token"]),"greenhouse",src.get("company")))
         for src in config.get("lever",[]) if only_source in (None,"lever") else []:
@@ -282,15 +360,11 @@ def discover(config: dict, only_source=None, dice_search_terms=None, registry_pa
         if only_source in (None,"himalayas") and config.get("himalayas",{}).get("enabled",False):
             tasks.append((pool.submit(himalayas_jobs,hours=_hours("himalayas"),
                         max_pages=config.get("himalayas",{}).get("max_pages",2)),"himalayas","Himalayas"))
-        for future,source,company in tasks:
-            key=f"{source}:{company or source}"
-            started=datetime.now(timezone.utc)
-            try:
-                result=future.result();jobs.extend(result)
-                health[key]={"source":source,"company":company,"status":"OK","jobs_returned":len(result),"checked_at":started.isoformat()}
-            except Exception as e:
-                err={"source":source,"company":company,"error":str(e)};errors.append(err)
-                health[key]={"source":source,"company":company,"status":"ERROR","jobs_returned":0,"error":str(e),"checked_at":started.isoformat()}
+        _collect_source_futures(tasks, jobs, errors, health, discovery_deadline)
+    finally:
+        # Do not join stuck network tasks before writing verified discovery
+        # results; completed work is already retained in jobs and health.
+        pool.shutdown(wait=False, cancel_futures=True)
 
     dedup={}
     for job in jobs:
