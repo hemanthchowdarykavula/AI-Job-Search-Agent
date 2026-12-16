@@ -241,4 +241,18 @@ if __name__=="__main__":
     p.add_argument("--accepted-slot",help="Slot already accepted by the workflow guard, e.g. 2026-09-28T10:00.")
     p.add_argument("--force",action="store_true",help="Allow a manual test outside the scheduled 07:30-21:00 ET run slots.")
     a=p.parse_args()
-    print(json.dumps(run_scheduled(a.sources,a.ledger,not a.no_resumes,a.limit,a.force,accepted_slot=a.accepted_slot),indent=2))
+    # Railway limits each replica to 500 log lines per second. The full cycle
+    # summary can include thousands of source/tenant watermarks and discovered
+    # job records, so never print that potentially huge structure to stdout.
+    # run_scheduled persists its complete operational state and cycle reports.
+    result=run_scheduled(a.sources,a.ledger,not a.no_resumes,a.limit,a.force,accepted_slot=a.accepted_slot)
+    fields=("status","cycle_status","cycle_id","scheduler_mode",
+            "scheduler_local_time","scan_cutoff_local","scan_window_hours",
+            "jobs_discovered","jobs_verified","resumes_generated",
+            "applications_processed")
+    concise={key:result[key] for key in fields if key in result}
+    failures=result.get("failed_providers") or []
+    concise["failed_provider_count"]=len(failures)
+    if failures:
+        concise["failed_providers_sample"]=failures[:20]
+    print(json.dumps(concise,ensure_ascii=False,default=str),flush=True)
