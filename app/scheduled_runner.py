@@ -41,6 +41,20 @@ RUN_SLOTS=((7,30),(10,0),(12,30),(15,30),(18,30),(21,0))
 SLOT_RECOVERY_MINUTES=55
 INCREMENTAL_WINDOW_HOURS=2.5
 RUN_WEEKDAYS={0,1,2,3,4}  # Monday-Friday
+# Limit routine recovery after stale scheduler checkpoints. A prolonged outage
+# must not force every source to crawl weeks of history on every 2.5-hour slot.
+# The user wants currently OPEN jobs, so recent-window recovery is prioritized.
+MAX_STALE_RECOVERY_HOURS=72
+
+
+def _bounded_source_cutoff(now, previous, fallback):
+    """Safely cap stale provider/tenant watermarks without moving ahead of now."""
+    floor = now - timedelta(hours=MAX_STALE_RECOVERY_HOURS)
+    point = previous or fallback
+    if point > now:
+        return fallback if fallback <= now else now
+    return max(point, floor)
+
 
 def _load_state():
     if not STATE_PATH.exists(): return {}
@@ -82,7 +96,12 @@ def _scheduled_cutoff(now,state):
     days_back=3 if now.weekday()==0 else 1
     prior_date=today-timedelta(days=days_back)
     prior_close=datetime(prior_date.year,prior_date.month,prior_date.day,FINAL_HOUR,tzinfo=ET)
-    if last is None:return prior_close,"bootstrap"
+    if last is None:return max(prior_close, now-timedelta(hours=MAX_STALE_RECOVERY_HOURS)),"bootstrap"
+    # After prolonged scheduler outages, a 6-week discovery window can trap
+    # a cycle for hours and prevent dashboard publishing. Recover the last
+    # 72 hours and keep failed-provider state visible for future retries.
+    if now-last > timedelta(hours=MAX_STALE_RECOVERY_HOURS):
+        return now-timedelta(hours=MAX_STALE_RECOVERY_HOURS),"stale_recovery"
     if last.date()!=today:return last,"bootstrap"
     return last,"incremental"
 
@@ -129,7 +148,9 @@ def run_scheduled(sources="data/job_sources.json",ledger="generated/job_ledger.j
     source_cutoffs={}
     source_hours={}
     for provider in providers:
-        provider_cutoff=_parse_state_time(watermarks.get(provider)) or cutoff
+        provider_cutoff=_bounded_source_cutoff(
+            now, _parse_state_time(watermarks.get(provider)), cutoff
+        )
         source_cutoffs[provider]=provider_cutoff.isoformat()
         source_hours[provider]=max(1,(now-provider_cutoff).total_seconds())/3600.0+(5.0/60.0)
     discovery_hours=hours+(5.0/60.0)
@@ -159,7 +180,12 @@ def run_scheduled(sources="data/job_sources.json",ledger="generated/job_ledger.j
         unit=src.get("company") or src.get("tenant")
         if not unit:continue
         key=f"workday:{unit}"
-        unit_cutoff=_parse_state_time(unit_watermarks.get(key)) or _parse_state_time(watermarks.get("workday")) or cutoff
+        unit_cutoff=_bounded_source_cutoff(
+            now,
+            _parse_state_time(unit_watermarks.get(key))
+            or _parse_state_time(watermarks.get("workday")),
+            cutoff,
+        )
         source_unit_hours[key]=max(1,(now-unit_cutoff).total_seconds())/3600.0+(5.0/60.0)
     # Reserve time for publishing results and the cache, even if source coverage
     # and resume generation exceed a single scheduled slot's execution budget.
@@ -244,6 +270,8 @@ def run_scheduled(sources="data/job_sources.json",ledger="generated/job_ledger.j
     _save_state(state)
     summary["source_watermarks"]=next_watermarks
     summary["source_unit_watermarks"]=next_unit_watermarks
+    summary["stale_recovery_window_capped"] = mode == "stale_recovery"
+    summary["stale_recovery_max_hours"] = MAX_STALE_RECOVERY_HOURS
     summary["scheduler_mode"]=mode
     summary["scheduler_local_time"]=now.isoformat()
     summary["daily_final_cycle"]=active_slot==(21,0) if not force else now.hour==FINAL_HOUR
