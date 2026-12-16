@@ -220,10 +220,21 @@ def run_scheduled(sources="data/job_sources.json",ledger="generated/job_ledger.j
     # provider keeps the old cutoff instead of falling forward to the new global
     # success timestamp on the next run.
     next_watermarks={provider:source_cutoffs[provider] for provider in providers}
-    next_watermarks.update(watermarks)
+    # Old saved provider watermarks must not undo the stale-window cap.
+    # Keep provider history semantics within the recent recovery horizon.
+    for provider, previous in watermarks.items():
+        if provider not in next_watermarks:
+            next_watermarks[provider] = _bounded_source_cutoff(
+                now, _parse_state_time(previous), cutoff
+            ).isoformat()
     for provider,status in source_status.items():
         if status=="OK":next_watermarks[provider]=now.isoformat()
-    next_unit_watermarks=dict(unit_watermarks)
+    next_unit_watermarks={
+        unit: _bounded_source_cutoff(
+            now, _parse_state_time(previous), cutoff
+        ).isoformat()
+        for unit, previous in unit_watermarks.items()
+    }
     unit_status=summary.get("source_unit_status") or {}
     # Every Workday tenant supplied to discovery completed unless it appears in
     # source_errors. Seed status for learned tenants too, because older reports
