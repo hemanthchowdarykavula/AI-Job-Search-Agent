@@ -116,11 +116,6 @@ jobs:
       # employer-universe-enrichment workflow independently; production consumes
       # the latest persisted company/source registry without waiting for enrichment.
 
-      - name: Audit configured source health
-        if: steps.guard.outputs.should_run == 'true'
-        run: |
-          python -m app.source_health --sources data/job_sources.json --output state/source_health.json
-
       - name: Run scheduled production cycle
         if: steps.guard.outputs.should_run == 'true'
         env:
@@ -215,6 +210,15 @@ jobs:
               fi
             fi
           fi
+
+      # Health auditing is diagnostic and can enumerate thousands of sources.
+      # Keep it off the critical discovery/resume/publishing path.
+      - name: Audit configured source health (bounded, nonblocking)
+        if: steps.guard.outputs.should_run == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          python -m app.source_health --sources data/job_sources.json --output state/source_health.json
 
       - uses: actions/upload-artifact@v4
         if: steps.guard.outputs.should_run == 'true'
