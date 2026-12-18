@@ -9,7 +9,8 @@ on:
         type: boolean
 
 concurrency:
-  group: production-job-cycle
+  # Separate the optimized cycle from an old run blocked in its legacy audit.
+  group: production-job-cycle-optimized
   cancel-in-progress: false
 
 permissions:
@@ -116,11 +117,6 @@ jobs:
       # employer-universe-enrichment workflow independently; production consumes
       # the latest persisted company/source registry without waiting for enrichment.
 
-      - name: Audit configured source health
-        if: steps.guard.outputs.should_run == 'true'
-        run: |
-          python -m app.source_health --sources data/job_sources.json --output state/source_health.json
-
       - name: Run scheduled production cycle
         if: steps.guard.outputs.should_run == 'true'
         env:
@@ -214,6 +210,17 @@ jobs:
                 echo "::warning::Hosted dashboard sync failed after 12 attempts. Production discovery and resume processing completed successfully; dashboard publishing can recover on the next run."
               fi
             fi
+          fi
+
+      - name: Audit configured source health after production (bounded and nonblocking)
+        if: steps.guard.outputs.should_run == 'true'
+        continue-on-error: true
+        run: |
+          echo "Auditing sources after discovery and dashboard sync; maximum 45 seconds."
+          if timeout --signal=TERM --kill-after=5s 45s python -m app.source_health --sources data/job_sources.json --output state/source_health.json; then
+            echo "Source-health audit completed."
+          else
+            echo "::warning::Source-health audit exceeded its limit or encountered blocked providers. Job discovery was not delayed."
           fi
 
       - uses: actions/upload-artifact@v4
