@@ -1,5 +1,5 @@
 from __future__ import annotations
-import argparse,json
+import argparse,json,time
 from datetime import datetime,timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -162,16 +162,22 @@ def run_cycle(sources="data/job_sources.json",hours=24,ledger="generated/job_led
  finalized_rel=f"generated/cycles/{stamp}_finalized.json"
  manifest_rel=f"generated/cycles/{stamp}_manifest.json"
  queue_rel=f"generated/cycles/{stamp}_application_queue.json"
+ print("CYCLE_STAGE_START discovery",flush=True)
+ discovery_started=time.monotonic()
  discovery=discover_and_filter(sources,hours,ledger_path=ledger,since=since,scan_now=scan_now,source_since=source_since,source_hours=source_hours,source_unit_hours=source_unit_hours)
+ print(f"CYCLE_STAGE_DONE discovery seconds={round(time.monotonic()-discovery_started)} discovered={discovery.get('discovered',0)} eligible={discovery.get('eligible',0)}",flush=True)
  _write(eligible_rel,discovery)
  # Persist per-source reliability after every real cycle. This is independent
  # from job eligibility and only controls retries/repair scheduling.
  update_source_reliability(discovery.get("source_unit_status") or {},now=scan_now)
  update_source_repair_queue()
+ print("CYCLE_STAGE_START final_verification",flush=True)
+ verify_started=time.monotonic()
  if source_hours:
   finalized=finalize_report_by_source(str(ROOT/eligible_rel),str(ROOT/finalized_rel),hours=hours,now=scan_now,source_hours=source_hours,since=since)
  else:
   finalized=finalize_report(str(ROOT/eligible_rel),str(ROOT/finalized_rel),hours=hours,now=scan_now,since=since)
+ print(f"CYCLE_STAGE_DONE final_verification seconds={round(time.monotonic()-verify_started)} finalized={finalized.get('finalized',0)}",flush=True)
  _sync_finalized(finalized.get("jobs") or finalized.get("results") or [],ledger,stamp)
  retry_items=_retry_items_from_ledger(ledger,hours=hours,now=scan_now,since=since) if generate_resumes else []
  finalized_results=list(finalized.get("results") or finalized.get("jobs") or [])
@@ -186,8 +192,11 @@ def run_cycle(sources="data/job_sources.json",hours=24,ledger="generated/job_led
   _write(finalized_rel,finalized)
  manifest=[]
  if generate_resumes and finalized.get("finalized"):
+  print(f"CYCLE_STAGE_START resume_generation finalized={finalized.get('finalized')}",flush=True)
+  resume_started=time.monotonic()
   manifest=prepare(str(ROOT/finalized_rel),str(ROOT/manifest_rel),external_id=external_id,limit=limit)
   _sync_manifest(manifest,ledger,stamp)
+  print(f"CYCLE_STAGE_DONE resume_generation seconds={round(time.monotonic()-resume_started)} prepared={len(manifest)}",flush=True)
  queue=build_application_queue(str(ROOT/manifest_rel),str(ROOT/queue_rel)) if manifest else []
  # Dashboard-facing eligibility is intentionally the final application-ready
  # count. Preliminary filter matches remain available in the eligible report,
