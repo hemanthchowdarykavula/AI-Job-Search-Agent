@@ -100,133 +100,173 @@ def _history_identities(row: dict) -> list[str]:
     return list(dict.fromkeys(identity for identity in identities if identity))
 
 
-def _build_jobs_with_history() -> list[dict]:
-    """Build current jobs plus preserved historical dashboard application rows."""
-    current = list(_ORIGINAL_JOBS())
-    hidden = dashboard._hidden_keys()
-    ledger = dashboard._json(dashboard.LEDGER, {"jobs": {}})
-    ledger_jobs = ledger.get("jobs") or {}
+# Historical snapshots are immutable: they record what was READY when the run
+# finished, not whether the person subsequently submitted an application.
+# Only explicit submission evidence can turn one of these rows into Applied.
+HISTORICAL_CUTOFF_CYCLE = "20261103T141000Z"
+HISTORICAL_CUTOFF_DATE = "2026-11-03"
+
+
+def _historical_submissions() -> tuple[list[dict], dict]:
+    """Read original mounted-volume submission records without modifying them."""
+    roots = (Path("/data/generated"), Path("/data"))
+    confirmed = []
+    old_jobs = {}
+    for root in roots:
+        if root.resolve() == Path(STATE_DIR).resolve():
+            continue
+        path = root / "confirmed_applications.json"
+        if path.is_file():
+            raw = dashboard._json(path, {"applications": []})
+            rows = raw.get("applications", []) if isinstance(raw, dict) else raw
+            if isinstance(rows, list):
+                confirmed = [row for row in rows if isinstance(row, dict)]
+                break
+    for root in roots:
+        if root.resolve() == Path(STATE_DIR).resolve():
+            continue
+        path = root / "job_ledger.json"
+        if path.is_file():
+            raw = dashboard._json(path, {"jobs": {}})
+            if isinstance(raw, dict) and isinstance(raw.get("jobs"), dict):
+                old_jobs = raw["jobs"]
+                break
+    return confirmed, old_jobs
+
+
+def _match_aliases(row: dict) -> list[str]:
+    keys = _history_identities(row)
+    company = str(row.get("company") or row.get("company_name") or "").strip().casefold()
+    title = str(row.get("title") or row.get("job_title") or "").strip().casefold()
+    if company and title:
+        keys.append(f"company-title:{company}|{title}")
+    return list(dict.fromkeys(keys))
+
+
+def _historical_applied_rows() -> dict[str, list[dict]]:
+    """Find explicitly submitted historical jobs, preserving their original run."""
     runs = dashboard._pipeline_runs()
-    _, confirmed = dashboard._confirmed_map()
-
-    out: list[dict] = []
-    seen: set[str] = set()
-
-    def add(item: dict, identity_row: dict | None = None) -> None:
-        identities = _history_identities(identity_row or item)
-        if identities and any(identity in seen for identity in identities):
-            return
-        explicit_key = str(item.get("key") or "")
-        if explicit_key and explicit_key in hidden:
-            return
-        seen.update(identities)
-        out.append(item)
-
-    # 1) Live/current operational rows keep their current status and metadata.
-    for item in current:
-        key = str(item.get("key") or "")
-        add(item, ledger_jobs.get(key) or item)
-
-    # 2) Applied history is authoritative even if a later ledger no longer has
-    # an active copy of that job.
-    for hist in confirmed:
-        key = str(hist.get("job_key") or "").strip()
-        if not key or key in hidden:
+    snapshots = []
+    for run in runs:
+        cycle = str(run.get("cycle_id") or "")
+        if not cycle or cycle > HISTORICAL_CUTOFF_CYCLE:
             continue
-        ledger_row = ledger_jobs.get(key) or {}
-        rp = dashboard._resume_path(ledger_row) or dashboard._resume_path_from_confirmed(hist)
-        status = str(hist.get("status") or "SUBMITTED_CONFIRMED")
-        submitted_at = hist.get("submitted_at") or ledger_row.get("submitted_at")
-        source = ledger_row.get("source") or hist.get("source") or ""
-        url = hist.get("url") or ledger_row.get("url") or (ledger_row.get("queue_item") or {}).get("url") or ""
-        portal_row = dict(ledger_row)
-        portal_row.setdefault("source", source)
-        portal_row.setdefault("url", url)
-        item = {
-            "key": key,
-            "company": hist.get("company") or ledger_row.get("company") or "Unknown company",
-            "title": hist.get("title") or ledger_row.get("title") or "Unknown role",
-            "status": status,
-            "stage": dashboard._stage(status),
-            "source": source,
-            "portal": dashboard._portal(portal_row),
-            "url": url,
-            "resume": rp.name if rp else None,
-            "resume_url": "/resume/" + quote(key, safe="") if rp else None,
-            "resume_available": bool(rp),
-            "updated": submitted_at or ledger_row.get("last_seen") or ledger_row.get("first_seen"),
-            "created": ledger_row.get("first_seen") or submitted_at,
-            "location": ledger_row.get("location") or hist.get("location") or "",
-            "pipeline": ledger_row.get("cycle_id") or dashboard._pipeline_for(submitted_at, runs),
-            "applied_at": submitted_at,
-            "reason": hist.get("reason") or ledger_row.get("application_reason") or "",
-        }
-        add(item, {**ledger_row, **hist, "key": key})
+        for row in dashboard._cycle_snapshot(cycle):
+            if isinstance(row, dict):
+                snapshots.append((cycle, row))
+    aliases: dict[str, list[int]] = {}
+    for index, (_, row) in enumerate(snapshots):
+        for alias in _match_aliases(row):
+            aliases.setdefault(alias, []).append(index)
 
-    # 3) Preserve every historical application-ready row from cycle snapshots.
-    # Iterate newest first so duplicate identities keep their most recent copy.
-    for run in reversed(runs):
-        cycle_id = run.get("cycle_id")
-        if not cycle_id:
+    archived_confirmed, old_jobs = _historical_submissions()
+    fresh_confirmed = dashboard._confirmed_map()[1]
+    confirmed = [*archived_confirmed, *fresh_confirmed]
+    applied = {}
+    direct_statuses = {"SUBMITTED", "SUBMITTED_CONFIRMED"}
+    evidence = []
+    for row in confirmed:
+        if str(row.get("status") or "SUBMITTED_CONFIRMED").upper() in direct_statuses:
+            evidence.append(row)
+    for key, row in old_jobs.items():
+        if isinstance(row, dict) and str(row.get("application_status") or "").upper() in direct_statuses:
+            evidence.append({**row, "job_key": key, "status": row["application_status"]})
+    for row in evidence:
+        matching = set()
+        for alias in _match_aliases({**row, "key": row.get("job_key") or row.get("key") or ""}):
+            matching.update(aliases.get(alias, ()))
+        # Company/title matching is only a fallback for older confirmed records
+        # with missing job ids or changing ATS ids, not proof by itself for
+        # ambiguous same-title requisitions.
+        if not matching:
             continue
-        for index, row in enumerate(dashboard._cycle_snapshot(cycle_id)):
-            if not isinstance(row, dict):
-                continue
-            stored_key = str(
-                row.get("job_key")
-                or row.get("key")
-                or row.get("external_id")
-                or row.get("job_id")
-                or ""
-            ).strip()
-            if stored_key and stored_key in hidden:
-                continue
-            ledger_row = ledger_jobs.get(stored_key) or {}
-            rp = dashboard._resume_path(row) or dashboard._resume_path(ledger_row)
-            status = str(row.get("next_action") or "READY_TO_APPLY")
-            created = (
-                row.get("created")
-                or row.get("first_seen")
-                or row.get("created_at")
-                or run.get("created")
-            )
-            source = row.get("source") or ledger_row.get("source") or ""
-            url = (
-                row.get("url")
-                or row.get("job_url")
-                or row.get("apply_url")
-                or ledger_row.get("url")
-                or (ledger_row.get("queue_item") or {}).get("url")
-                or ""
-            )
-            display_key = stored_key or f"historical:{cycle_id}:{index}"
-            portal_row = dict(ledger_row)
-            portal_row.update({"source": source, "url": url})
+        for index in matching:
+            cycle, original = snapshots[index]
+            name = str(original.get("company") or original.get("company_name") or "")
+            title = str(original.get("title") or original.get("job_title") or "")
+            job_key = str(original.get("job_key") or original.get("key") or original.get("external_id") or original.get("job_id") or row.get("job_key") or f"historical:{cycle}:{index}")
+            application_time = row.get("submitted_at") or row.get("applied_at")
+            status = str(row.get("status") or "SUBMITTED_CONFIRMED")
             item = {
-                "key": display_key,
-                "company": row.get("company") or row.get("company_name") or ledger_row.get("company") or "Unknown company",
-                "title": row.get("title") or row.get("job_title") or ledger_row.get("title") or "Unknown role",
+                "key": job_key,
+                "company": name or row.get("company") or "Unknown company",
+                "title": title or row.get("title") or "Unknown role",
                 "status": status,
-                "stage": dashboard._stage(status),
-                "source": source,
-                "portal": dashboard._portal(portal_row),
-                "url": url,
-                "resume": rp.name if rp else None,
-                "resume_url": "/resume/" + quote(stored_key, safe="") if rp and stored_key else None,
-                "resume_available": bool(rp),
-                "updated": ledger_row.get("last_seen") or created,
-                "created": created,
-                "location": row.get("location") or ledger_row.get("location") or "",
-                "pipeline": cycle_id,
-                "applied_at": None,
-                "reason": ledger_row.get("application_reason") or "",
+                "stage": "Applied",
+                "source": original.get("source") or row.get("source") or "",
+                "portal": dashboard._portal(original),
+                "url": original.get("url") or original.get("job_url") or row.get("url") or "",
+                "resume": None,
+                "resume_url": None,
+                "resume_available": False,
+                "updated": application_time or row.get("last_seen") or "",
+                "created": original.get("created") or original.get("first_seen") or "",
+                "location": original.get("location") or row.get("location") or "",
+                "pipeline": cycle,
+                "applied_at": application_time,
+                "reason": row.get("reason") or "",
             }
-            add(item, {**ledger_row, **row, "key": stored_key} if stored_key else row)
+            applied.setdefault(cycle, []).append(item)
+    # All dates and individual pipeline views must show the same submitted jobs.
+    result = {}
+    for cycle, items in applied.items():
+        distinct = {}
+        for item in items:
+            distinct[item["key"]] = item
+        result[cycle] = list(distinct.values())
+    print(f"Historical application status recovery: snapshots={len(snapshots)}; confirmed={len(archived_confirmed)}; archived_ledger={len(old_jobs)}; applied={sum(len(v) for v in result.values())}", flush=True)
+    return result
 
-    out.sort(
-        key=lambda item: item.get("updated") or item.get("applied_at") or item.get("created") or "",
-        reverse=True,
-    )
+
+_HISTORICAL_APPLIED_CACHE: dict = {"signature": None, "cycles": {}}
+
+
+def _applied_by_cycle() -> dict[str, list[dict]]:
+    root = Path("/data/generated")
+    paths = (root / "confirmed_applications.json", root / "job_ledger.json", dashboard.CONFIRMED)
+    sig = []
+    for path in paths:
+        try:
+            stat = path.stat()
+            sig.append((stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            sig.append((0, 0))
+    signature = tuple(sig)
+    if signature != _HISTORICAL_APPLIED_CACHE["signature"]:
+        _HISTORICAL_APPLIED_CACHE["cycles"] = _historical_applied_rows()
+        _HISTORICAL_APPLIED_CACHE["signature"] = signature
+    return _HISTORICAL_APPLIED_CACHE["cycles"]
+
+
+_ORIGINAL_PIPELINE_JOBS = dashboard._pipeline_jobs
+
+
+def _pipeline_jobs_applied_only(cycle_id: str) -> list[dict]:
+    if cycle_id and cycle_id <= HISTORICAL_CUTOFF_CYCLE:
+        return _applied_by_cycle().get(cycle_id, [])
+    return _ORIGINAL_PIPELINE_JOBS(cycle_id)
+
+
+dashboard._pipeline_jobs = _pipeline_jobs_applied_only
+
+
+def _build_jobs_with_history() -> list[dict]:
+    """Retain new live jobs; for pre-November-3 runs display Applied only."""
+    out = list(_ORIGINAL_JOBS())
+    hidden = dashboard._hidden_keys()
+    seen = set()
+    for row in out:
+        seen.update(_match_aliases(row))
+    for items in _applied_by_cycle().values():
+        for row in items:
+            if str(row.get("key") or "") in hidden:
+                continue
+            aliases = _match_aliases(row)
+            if any(alias in seen for alias in aliases):
+                continue
+            seen.update(aliases)
+            out.append(row)
+    out.sort(key=lambda row: row.get("updated") or row.get("applied_at") or row.get("created") or "", reverse=True)
     return out
 
 
