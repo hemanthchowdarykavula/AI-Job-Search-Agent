@@ -247,11 +247,57 @@ def _jobs_with_history() -> list[dict]:
 dashboard._jobs = _jobs_with_history
 
 
+
+def _restore_prebaseline_pipeline_history() -> None:
+    """Show historical cycles through the November 3 reference run, without moving
+    or deleting any newer persistent data. The current day's sync writes as normal.
+    """
+    import re
+    from datetime import datetime, timezone
+    dest = Path(STATE_DIR) / "cycles"
+    dest.mkdir(parents=True, exist_ok=True)
+    cutoff = datetime(2026, 11, 3, 14, 10, tzinfo=timezone.utc)
+    roots = [Path("/data"), Path("/data/generated"), Path("/data/state"),
+             Path("/data/dashboard"), Path("/data/job-agent"), Path("/data/job-dashboard")]
+    restored = 0
+    inspected = []
+    for root in roots:
+        source_dir = root / "cycles"
+        if not source_dir.is_dir() or source_dir.resolve() == dest.resolve():
+            continue
+        candidates = list(source_dir.glob("*_summary.json"))
+        inspected.append(f"{source_dir}:{len(candidates)}")
+        for summary in candidates:
+            name = summary.name
+            match = re.match(r"^(\\d{8}T\\d{6}Z)_summary\\.json$", name)
+            if not match:
+                continue
+            try:
+                timestamp = datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            if timestamp > cutoff:
+                continue
+            cycle_id = match.group(1)
+            for item in source_dir.glob(cycle_id + "_*"):
+                # The dashboard reads these snapshot files and preserves their
+                # original historical run summaries and ready-to-apply rows.
+                if item.is_file() and item.suffix == ".json":
+                    target = dest / item.name
+                    if not target.exists() and not target.is_symlink():
+                        try:
+                            target.symlink_to(item.resolve())
+                            restored += 1
+                        except OSError as exc:
+                            print(f"History link failed for {item.name}: {exc}", flush=True)
+    print(f"November 3 historical restore: linked_files={restored}; searched={inspected}", flush=True)
+
 @app.on_event("startup")
 def cleanup_dashboard_persistent_state() -> None:
     """Keep Railway dashboard state bounded without deleting dashboard history."""
     state_dir = Path(STATE_DIR)
     state_dir.mkdir(parents=True, exist_ok=True)
+    _restore_prebaseline_pipeline_history()
 
     removed: list[dict] = []
     _remove_file(state_dir / "seen_jobs.json", removed)
