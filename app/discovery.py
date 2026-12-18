@@ -1,6 +1,8 @@
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+import os
+import time
 from app.sources.greenhouse import fetch_jobs as greenhouse_jobs
 from app.sources.lever import fetch_jobs as lever_jobs
 from app.sources.ashby import fetch_jobs as ashby_jobs
@@ -40,6 +42,15 @@ import json
 DIRECT_PROVIDERS=("greenhouse","lever","ashby","smartrecruiters","workday","successfactors","icims","oracle","eightfold","ukg","ultipro","ultipro_ukg","adp_workforce_now","avature","phenom","paylocity","workable","jazzhr","jazzhr_alt","dayforce","cornerstone","jobvite","recruitee","teamtailor","bamboohr","breezyhr","rippling","pinpoint","careerplug","freshteam","jobscore","personio","comeet","neogov","clearcompany","applicantpro","fountain","hirebridge","zoho_recruit","manatal","join","applitrack","hireology","paycor","peopleadmin","isolved","hibob","gohire","hiringthing","homerun","pageup","dover","gem","polymer","hirehive","deel","applicantstack","ceipal","trakstar_hire","recruiting_com","taleo","brassring","paycom","bullhorn","jobdiva","greenhouse_eu","trinet","kula","rival","werecruit","firststage","recruiterbox","talentbrew","radancy","paradox","schooljobs","higheredjobs","talentreef","icims_alt","jobappnetwork","myworkchoice")
 FALLBACK_ATS_PROVIDERS=()
 ALL_ATS_PROVIDERS=DIRECT_PROVIDERS+FALLBACK_ATS_PROVIDERS
+
+def _discovery_worker_count():
+    """Bound parallel source scans to avoid flooding external ATS endpoints."""
+    try:
+        requested=int(os.environ.get("DISCOVERY_MAX_WORKERS", "24"))
+    except ValueError:
+        requested=24
+    return max(4,min(requested,32))
+
 
 def discover(config: dict, only_source=None, dice_search_terms=None, registry_path=None, hours=24, health_path="state/source_health.json", source_hours=None, source_unit_hours=None, return_coverage=False) -> list[dict]:
     registry_path=registry_path or str(DEFAULT_PATH)
@@ -150,7 +161,10 @@ def discover(config: dict, only_source=None, dice_search_terms=None, registry_pa
         config[provider]=kept
     # Network-bound ATS/company calls are independent. Run them concurrently so a
     # slow Workday tenant cannot serially block every other source in the hourly cycle.
-    with ThreadPoolExecutor(max_workers=10) as pool:
+    scan_started=time.monotonic()
+    workers=_discovery_worker_count()
+    print(f"DISCOVERY_START workers={workers}",flush=True)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         for src in config.get("greenhouse",[]) if only_source in (None,"greenhouse") else []:
             tasks.append((pool.submit(greenhouse_jobs,src["board_token"]),"greenhouse",src.get("company")))
         for src in config.get("lever",[]) if only_source in (None,"lever") else []:
@@ -282,15 +296,28 @@ def discover(config: dict, only_source=None, dice_search_terms=None, registry_pa
         if only_source in (None,"himalayas") and config.get("himalayas",{}).get("enabled",False):
             tasks.append((pool.submit(himalayas_jobs,hours=_hours("himalayas"),
                         max_pages=config.get("himalayas",{}).get("max_pages",2)),"himalayas","Himalayas"))
-        for future,source,company in tasks:
+        # Consume completed tasks as they finish; an early slow source should not
+        # block progress reporting or completed results from other providers.
+        # No source is silently dropped: all submitted futures are still awaited.
+        task_details={future:(source,company) for future,source,company in tasks}
+        completed=0
+        total=len(task_details)
+        print(f"DISCOVERY_SUBMITTED sources={total} workers={workers}",flush=True)
+        for future in as_completed(task_details):
+            source,company=task_details[future]
             key=f"{source}:{company or source}"
-            started=datetime.now(timezone.utc)
+            checked_at=datetime.now(timezone.utc).isoformat()
             try:
-                result=future.result();jobs.extend(result)
-                health[key]={"source":source,"company":company,"status":"OK","jobs_returned":len(result),"checked_at":started.isoformat()}
+                result=future.result()
+                jobs.extend(result)
+                health[key]={"source":source,"company":company,"status":"OK","jobs_returned":len(result),"checked_at":checked_at}
             except Exception as e:
-                err={"source":source,"company":company,"error":str(e)};errors.append(err)
-                health[key]={"source":source,"company":company,"status":"ERROR","jobs_returned":0,"error":str(e),"checked_at":started.isoformat()}
+                err={"source":source,"company":company,"error":str(e)}
+                errors.append(err)
+                health[key]={"source":source,"company":company,"status":"ERROR","jobs_returned":0,"error":str(e),"checked_at":checked_at}
+            completed+=1
+            if completed % 40 == 0 or completed == total:
+                print(f"DISCOVERY_PROGRESS done={completed}/{total} jobs={len(jobs)} errors={len(errors)} elapsed_seconds={round(time.monotonic()-scan_started)}",flush=True)
 
     dedup={}
     for job in jobs:
