@@ -1,4 +1,4 @@
-name: Dispatch optimized November 3 production cycle
+name: Cancel legacy source-health blocked production cycle
 on:
   push:
     branches:
@@ -9,19 +9,18 @@ permissions:
   actions: write
 
 jobs:
-  dispatch:
+  cancel-legacy:
     runs-on: ubuntu-latest
     steps:
-      - name: Dispatch optimized production run on main
+      - name: Cancel old stalled run 50317894052 only
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          curl --fail-with-body --show-error --retry 2 --retry-delay 2 \
+          curl --fail-with-body --show-error \
             -X POST \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/daily-discovery.yml/dispatches" \
-            -d '{"ref":"main","inputs":{"force":"true"}}'
-          echo "Requested one forced optimized production run on main."
+            "https://api.github.com/repos/${{ github.repository }}/actions/runs/50317894052/cancel"
+          echo "Requested cancellation of old stalled run only; optimized run unaffected."
