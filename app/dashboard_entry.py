@@ -269,7 +269,7 @@ def _restore_prebaseline_pipeline_history() -> None:
         inspected.append(f"{source_dir}:{len(candidates)}")
         for summary in candidates:
             name = summary.name
-            match = re.match(r"^(\\d{8}T\\d{6}Z)_summary\\.json$", name)
+            match = re.match(r"^(\d{8}T\d{6}Z)_summary\.json$", name)
             if not match:
                 continue
             try:
