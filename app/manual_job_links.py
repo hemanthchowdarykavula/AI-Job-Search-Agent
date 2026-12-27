@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import threading
+from contextvars import ContextVar
 try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows/local fallback
@@ -44,6 +45,33 @@ router = APIRouter()
 _STATE_LOCK = threading.RLock()
 _PREPARE_LOCK = threading.Lock()
 _BATCH_LOCK = threading.Lock()
+_PROFILE2_BATCH_LOCK = threading.Lock()
+# The second profile shares the resolver and queue lifecycle, never the original
+# profile's persistent records, artifact access, or resume content.
+_profile2 = ContextVar("manual_profile2", default=False)
+
+def _queue_dir():
+    return STATE_DIR / "profile2_manual_job_links" if _profile2.get() else MANUAL_DIR
+
+def _state_file():
+    return _queue_dir() / "manual_jobs.json" if _profile2.get() else STATE_FILE
+
+def _work_dir():
+    return _queue_dir() / "work" if _profile2.get() else WORK_DIR
+
+def _artifact_dir():
+    return _queue_dir() / "resumes" if _profile2.get() else ARTIFACT_DIR
+
+def _resume_route():
+    return "/profile-2/manual-resume/" if _profile2.get() else "/manual-resume/"
+
+def as_profile2(fn, *args, **kwargs):
+    token = _profile2.set(True)
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        _profile2.reset(token)
+
 
 _PROCESSING_STATUSES = {"PENDING", "JD_READY", "FETCHING_JD", "GENERATING_RESUME"}
 _PROVIDER_LABELS = {
@@ -304,7 +332,7 @@ def _now() -> str:
 def _load_state() -> dict:
     with _STATE_LOCK:
         try:
-            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            data = json.loads(_state_file().read_text(encoding="utf-8"))
             if isinstance(data, dict) and isinstance(data.get("jobs"), dict):
                 return data
         except Exception:
@@ -314,10 +342,10 @@ def _load_state() -> dict:
 
 def _save_state(data: dict) -> None:
     with _STATE_LOCK:
-        MANUAL_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = STATE_FILE.with_suffix(".tmp")
+        _queue_dir().mkdir(parents=True, exist_ok=True)
+        tmp = _state_file().with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        os.replace(tmp, STATE_FILE)
+        os.replace(tmp, _state_file())
 
 
 def _normalize_url(value: str) -> str:
@@ -669,7 +697,7 @@ def _public(row: dict) -> dict:
     out.pop("description", None)
     pdf = Path(str(row.get("pdf_path") or ""))
     out["resume_available"] = bool(row.get("pdf_path") and pdf.exists() and pdf.is_file())
-    out["resume_url"] = f"/manual-resume/{row['key']}" if out["resume_available"] else None
+    out["resume_url"] = f"{_resume_route()}{row['key']}" if out["resume_available"] else None
     return out
 
 
@@ -861,7 +889,11 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
         state = _load_state()
         state["jobs"][key] = row
         _save_state(state)
-        result = run_shared_resume_pipeline(raw)
+        if _profile2.get():
+            from app.profile2_resume import prepare_profile2_resume
+            result = prepare_profile2_resume(raw, _artifact_dir())
+        else:
+            result = run_shared_resume_pipeline(raw)
         row.update({
             "status": result.get("next_action") or "HOLD_RESUME_ERROR",
             "next_action": result.get("next_action"),
@@ -891,12 +923,12 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
 
 def process_jobs(keys: list[str]) -> None:
     """Process one manual batch sequentially, with a volume-backed lock across deploy overlap."""
-    with _BATCH_LOCK:
+    with (_PROFILE2_BATCH_LOCK if _profile2.get() else _BATCH_LOCK):
         lock_handle = None
         try:
             if fcntl is not None:
-                MANUAL_DIR.mkdir(parents=True, exist_ok=True)
-                lock_handle = (MANUAL_DIR / "batch.lock").open("a+", encoding="utf-8")
+                _queue_dir().mkdir(parents=True, exist_ok=True)
+                lock_handle = (_queue_dir() / "batch.lock").open("a+", encoding="utf-8")
                 fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
             for key in keys:
                 try:
@@ -965,8 +997,8 @@ def _recover_interrupted_jobs() -> list[str]:
     if keys:
         print(f"MANUAL STARTUP RECOVERY | jobs={len(keys)}", flush=True)
         threading.Thread(
-            target=process_jobs,
-            args=(keys,),
+            target=as_profile2 if _profile2.get() else process_jobs,
+            args=(process_jobs, keys) if _profile2.get() else (keys,),
             daemon=True,
             name="manual-job-recovery",
         ).start()
@@ -976,7 +1008,7 @@ def _recover_interrupted_jobs() -> list[str]:
 def reset_manual_state() -> int:
     """Delete only manual-link state/work/resumes and recreate an empty manual queue."""
     previous = len(_load_state().get("jobs") or {})
-    shutil.rmtree(MANUAL_DIR, ignore_errors=True)
+    shutil.rmtree(_queue_dir(), ignore_errors=True)
     _save_state({"version": 1, "jobs": {}})
     return previous
 
@@ -1045,8 +1077,8 @@ def delete_job(key: str) -> dict:
     state, row = _get(key)
     state["jobs"].pop(key, None)
     _save_state(state)
-    shutil.rmtree(WORK_DIR / _safe_key(key), ignore_errors=True)
-    shutil.rmtree(ARTIFACT_DIR / _safe_key(key), ignore_errors=True)
+    shutil.rmtree(_work_dir() / _safe_key(key), ignore_errors=True)
+    shutil.rmtree(_artifact_dir() / _safe_key(key), ignore_errors=True)
     return {"ok": True, "deleted": True, "key": key, "company": row.get("company"), "title": row.get("title")}
 
 
@@ -1104,7 +1136,10 @@ def api_add(body: LinksInput, background_tasks: BackgroundTasks):
             and x.get("status") != "READY_TO_APPLY"
         ]
         if keys:
-            background_tasks.add_task(process_jobs, keys)
+            if _profile2.get():
+                background_tasks.add_task(as_profile2, process_jobs, keys)
+            else:
+                background_tasks.add_task(process_jobs, keys)
         return {"ok": True, "jobs": jobs, "queued": len(keys)}
     except ValueError as exc:
         raise HTTPException(400, str(exc))
@@ -1138,7 +1173,10 @@ def api_retry(key: str, background_tasks: BackgroundTasks):
     })
     state["jobs"][key] = row
     _save_state(state)
-    background_tasks.add_task(process_jobs, [key])
+    if _profile2.get():
+        background_tasks.add_task(as_profile2, process_jobs, [key])
+    else:
+        background_tasks.add_task(process_jobs, [key])
     return {"ok": True, "job": _public(row), "queued": True}
 
 
@@ -1166,7 +1204,7 @@ def manual_resume(key: str):
     path = Path(str(row.get("pdf_path") or ""))
     if not row.get("pdf_path") or not path.exists() or not path.is_file() or path.suffix.lower() != ".pdf":
         raise HTTPException(404, "Resume not available")
-    allowed, resolved = ARTIFACT_DIR.resolve(), path.resolve()
+    allowed, resolved = _artifact_dir().resolve(), path.resolve()
     if allowed != resolved and allowed not in resolved.parents:
         raise HTTPException(403, "Invalid manual resume path")
     return FileResponse(resolved, media_type="application/pdf", headers={"Content-Disposition": f'inline; filename="{resolved.name}"'})
@@ -1308,6 +1346,7 @@ textarea:focus{border-color:#4b8bf0;box-shadow:0 0 0 3px rgba(75,139,240,.13)}
       <a href="/">⌂ <span>Job Discovery</span></a>
       <a class="active" href="/manual-links">🔗 <span>Manual Job Links</span></a>
       <a href="/pasted-jds">📝 <span>Paste Job Description</span></a>
+      <a href="/profile-2/manual-links">🔗 <span>Profile 2 · Manual Job Links</span></a>
     </nav>
   </aside>
   <main class="main">

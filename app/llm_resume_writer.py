@@ -854,14 +854,14 @@ def _write_cache(cache_key, value):
     tmp.replace(path)
 
 
-def _response_request_body(model: str, prompt: dict, service_tier: str | None = None) -> bytes:
+def _response_request_body(model: str, prompt: dict, service_tier: str | None = None, *, instructions: str | None = None) -> bytes:
     reasoning_effort = os.getenv("RESUME_LLM_REASONING_EFFORT", DEFAULT_REASONING_EFFORT)
     service_tier = service_tier or os.getenv("RESUME_LLM_SERVICE_TIER", DEFAULT_SERVICE_TIER)
     max_output_tokens = int(os.getenv("RESUME_LLM_MAX_OUTPUT_TOKENS", str(DEFAULT_MAX_OUTPUT_TOKENS)))
     return json.dumps(
         {
             "model": model,
-            "instructions": SYSTEM_PROMPT,
+            "instructions": SYSTEM_PROMPT if instructions is None else instructions,
             # The Responses API requires the user/input content to explicitly
             # mention JSON when json_object output formatting is requested.
             # Keep this in the shared request builder so initial and retry calls
@@ -920,14 +920,14 @@ def _flex_unavailable(code: int, detail: str, attempted_tier: str) -> bool:
     )
 
 
-def _call_responses_api(endpoint: str, key: str, model: str, prompt: dict, *, cache_key: str, request_kind: str) -> dict:
+def _call_responses_api(endpoint: str, key: str, model: str, prompt: dict, *, cache_key: str, request_kind: str, instructions: str | None = None) -> dict:
     preferred_tier = os.getenv("RESUME_LLM_SERVICE_TIER", DEFAULT_SERVICE_TIER)
     tiers = [preferred_tier]
     if preferred_tier == "flex":
         tiers.append("default")
 
     for index, tier in enumerate(tiers):
-        body = _response_request_body(model, prompt, service_tier=tier)
+        body = _response_request_body(model, prompt, service_tier=tier) if instructions is None else _response_request_body(model, prompt, service_tier=tier, instructions=instructions)
         req = request.Request(
             endpoint,
             data=body,

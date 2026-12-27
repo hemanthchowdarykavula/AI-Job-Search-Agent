@@ -340,7 +340,7 @@ small{color:#91a4bc}#message{margin-left:10px}
 <div class="app"><aside class="side">
 <div class="brand">💼 Auto Apply<small>Job Application Manager</small></div>
 <nav class="nav"><a href="/">⌂ Job Discovery</a><a href="/manual-links">🔗 Manual Job Links</a>
-<a class="active" href="/pasted-jds">📝 Paste Job Description</a></nav></aside>
+<a class="active" href="/pasted-jds">📝 Paste Job Description</a><a href="/profile-2/manual-links">🔗 Profile 2 · Manual Job Links</a></nav></aside>
 <main><h1>Paste Job Description</h1>
 <p class="muted">Paste any complete job description. This path bypasses job discovery and web extraction,
 but uses the same master-resume tailoring, audit, formatting, and DOCX/PDF validation pipeline as the other two paths.
