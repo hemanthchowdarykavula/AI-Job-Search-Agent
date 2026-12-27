@@ -129,7 +129,7 @@ class Profile2Tests(unittest.TestCase):
                 repaired=manual.as_profile2(manual._load_state)["jobs"][key]
                 self.assertEqual(repaired["status"],"PENDING")
                 self.assertIsNone(repaired["pdf_path"])
-                self.assertEqual(repaired["profile2_workflow_version"],2)
+                self.assertEqual(repaired["profile2_workflow_version"],3)
 
     def test_partial_jd_is_held_not_rendered(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(manual,"STATE_DIR",Path(folder)):
@@ -143,3 +143,20 @@ class Profile2Tests(unittest.TestCase):
                 self.assertEqual(r["status"],"HOLD_INCOMPLETE_JD")
                 writer.assert_not_called()
                 self.assertFalse(r["resume_available"])
+
+
+    def test_alternative_requirements_scored_once(self):
+        url="https://www.metacareers.com/profile/job_details/123456/"
+        override={"123456":{"title":"Data Engineer","application_url":"https://www.metacareers.com/profile/create_application/123456/",
+                            "description":"Experience Python or Java; SQL; team management.",
+                            "coverage_requirements":[
+                                {"label":"Python or Java","matches":["Python","Java"]},
+                                {"label":"SQL","matches":["SQL"]},
+                                {"label":"Team management","matches":["team management"]}]}}
+        env={"PROFILE2_VERIFIED_JOB_OVERRIDES_JSON":json.dumps(override),
+             "PROFILE2_BASE_RESUME_JSON":json.dumps(fixture())}
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ,env):
+            result=prepare_profile2_resume(resolve(url,manual),Path(folder),use_llm=False)
+            self.assertEqual(result["ats_audit"]["keyword_coverage"],67)
+            self.assertEqual(result["ats_audit"]["missing_jd_keywords"],["Team management"])
+            self.assertIsNotNone(result["ats_audit"]["internal_ats_score"])

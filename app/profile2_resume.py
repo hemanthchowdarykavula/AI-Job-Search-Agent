@@ -50,8 +50,23 @@ def load_base() -> dict:
 
 def _coverage(raw, base):
     profile = {"skill_categories": base["skills"], "experience": base["experience"]}
-    job = SimpleNamespace(description=raw["description"], title=raw["title"])
-    return build_coverage_plan(job, profile)
+    # Preserve the meaning of semicolon-separated qualifications instead of
+    # marking every skill in one long sentence as an alternative.
+    job = SimpleNamespace(description=re.sub(r";\s*", ";\n", raw["description"]), title=raw["title"])
+    plan = build_coverage_plan(job, profile)
+    from app.profile2_job_resolution import verified_override
+    entry = verified_override(raw.get("submitted_url")) or {}
+    groups = entry.get("coverage_requirements") or []
+    # Browser-verified disjunctive requirements are evaluated once each. The
+    # candidate need not possess every mutually interchangeable technology.
+    if groups and all(isinstance(g, dict) and isinstance(g.get("label"), str)
+                      and isinstance(g.get("matches"), list) and g["matches"]
+                      and all(isinstance(m, str) for m in g["matches"]) for g in groups):
+        plan["audit_groups"] = groups
+        plan["must_cover_terms"] = list(dict.fromkeys(g["label"] for g in groups))
+    elif not plan["must_cover_terms"]:
+        plan["must_cover_terms"] = plan["targeted_terms"]
+    return plan
 
 def _hits(text, terms):
     return sum(_contains(text, t) for t in terms)
@@ -354,9 +369,14 @@ def prepare_profile2_resume(raw, artifact_dir, *, use_llm=True):
     terms=plan["must_cover_terms"]
     text=_flat(profile)
     exptext=" ".join(b for e in profile["experience"] for b in e["bullets"])
-    present=[t for t in terms if _contains(text,t)]
+    groups=plan.get("audit_groups", [])
+    if groups:
+        present=[g["label"] for g in groups if any(_contains(text, t) for t in g["matches"])]
+        exp_present=[g["label"] for g in groups if any(_contains(exptext, t) for t in g["matches"])]
+    else:
+        present=[t for t in terms if _contains(text,t)]
+        exp_present=[t for t in terms if _contains(exptext,t)]
     missing=[t for t in terms if t not in present]
-    exp_present=[t for t in terms if _contains(exptext,t)]
     coverage=round(100*len(present)/len(terms)) if terms else None
     exp_coverage=round(100*len(exp_present)/len(terms)) if terms else None
     # Apply the same internal scoring weights as the original production audit,
@@ -384,6 +404,8 @@ def prepare_profile2_resume(raw, artifact_dir, *, use_llm=True):
            "experience_depth_coverage":exp_coverage,"missing_jd_keywords":missing,
            "quality_heuristics_are_advisory":True,"generation_source":mode,
            "generation_attempts":attempts,
+           "requirements_evaluated":len(terms),
+           "alternative_requirements_grouped":bool(groups),
            "note":"Internal ATS and recruiter-fit estimates use the shared scoring weights, not vendor ATS results."}
     attempt=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     # Use existing manual queue safe key convention so Delete removes exactly

@@ -4,7 +4,7 @@ import os
 import re
 from urllib.parse import urlsplit, urljoin
 
-VERSION = 2
+VERSION = 3
 OVERRIDES_VAR = "PROFILE2_VERIFIED_JOB_OVERRIDES_JSON"
 
 
@@ -72,13 +72,31 @@ def resolve(url, manual):
     raw = manual.fetch_manual_job(submitted)
     detail = raw.get("original_url") or raw.get("url") or submitted
     raw["job_detail_url"] = detail
+    # The EU Greenhouse region uses the same identifiable board tenant as the
+    # original US Greenhouse resolver. Trust it only for the exact official
+    # tenant/job URL, not for an arbitrary provider or redirect.
+    parsed = urlsplit(detail)
+    if (raw.get("ats_provider") == "greenhouse_eu"
+            and parsed.hostname == "job-boards.eu.greenhouse.io"
+            and re.fullmatch(r"/[^/]+/jobs/\d+/?", parsed.path)
+            and not raw.get("company_verified")):
+        tenant = parsed.path.split("/")[1]
+        label = manual._ats_company_hint("greenhouse", tenant, detail)
+        if label:
+            raw.update(company=label, company_key=label, company_verified=True,
+                       company_source="ats_tenant", ats_label="Greenhouse",
+                       ats_tenant=label)
+
     # Use the shared resolver's specific explicit application destination when
     # available, not a guessed career-home link or a third-party marketing URL.
     application = raw.get("application_url") or raw.get("apply_url")
     if application:
         try:
             application = manual._normalize_url(urljoin(detail, application))
-            if urlsplit(application).hostname == urlsplit(detail).hostname:
+            detail_ids = set(re.findall(r"[A-Za-z0-9_-]{6,}", urlsplit(detail).path.split("/")[-1] or urlsplit(detail).path.rstrip("/").split("/")[-1]))
+            same_job = (application == detail or any(x in application for x in detail_ids)
+                        or (raw.get("requisition_id") and str(raw["requisition_id"]) in application))
+            if urlsplit(application).hostname == urlsplit(detail).hostname and same_job:
                 raw["application_url"] = application
                 raw["url"] = application
             else:
