@@ -53,6 +53,47 @@ class Profile2Tests(unittest.TestCase):
             self.assertLess(result["ats_audit"]["keyword_coverage"],95)
             self.assertTrue(Path(result["pdf_path"]).is_file())
 
+    def test_shared_production_model_uses_only_profile2_master(self):
+        from app.profile2_resume import _llm_full_resume
+        from app import llm_resume_writer as writer
+        raw={"company":"Example Employer","title":"Data Engineer",
+             "description":"Required Python, SQL and ETL experience.","description_complete":True}
+        with patch.dict(os.environ,{"OPENAI_API_KEY":"test-key"}), \
+             patch.object(writer,"_read_cache",return_value=None), \
+             patch.object(writer,"_write_cache"), \
+             patch.object(writer,"_call_responses_api",return_value={"output_text":json.dumps(generated())}) as api:
+            result=_llm_full_resume(raw,fixture(),["Python","SQL"])
+        self.assertIsNotNone(result)
+        self.assertEqual(api.call_count,1)
+        self.assertEqual(api.call_args.kwargs["request_kind"],"profile2_shared_production")
+        prompt=api.call_args.args[3]
+        self.assertEqual([e["company"] for e in prompt["master_resume_technical_baseline"]["experience"]],
+                         [e["company"] for e in fixture()["experience"]])
+        self.assertEqual(prompt["structure_contract"]["employer_bullet_counts"],
+                         {e["company"]:len(e["bullets"]) for e in fixture()["experience"]})
+        for name in ("Fidelity Investments","Cigna Healthcare","Target Corporation"):
+            self.assertNotIn(name,json.dumps(prompt))
+
+    def test_shared_policy_and_score_preserve_original_defaults(self):
+        from app.resume_tailoring_policy import determine_tailoring_policy, RETENTION_FLOORS
+        from app.ats_audit import score_resume_content
+        from types import SimpleNamespace
+        job=SimpleNamespace(description="Required Python and SQL.",title="Data Engineer")
+        plan={"target_count":2}
+        original=determine_tailoring_policy(job,plan)
+        self.assertEqual(original["minimum_master_bullets_retained"],RETENTION_FLOORS[original["mode"]])
+        other=determine_tailoring_policy(job,plan,employer_counts={"Retail":8,"Healthcare":7,"Finance":7})
+        self.assertEqual(other["mode"],original["mode"])
+        self.assertEqual(list(other["minimum_master_bullets_retained"].values()),
+                         list(original["minimum_master_bullets_retained"].values()))
+        s=score_resume_content(keyword_coverage=100*7/9,experience_coverage=100*6/9,
+                               title_alignment=100,section_score=100,bullet_count_score=100,
+                               bullets=["Developed Python and SQL pipelines."])
+        self.assertEqual(s["compatibility_score"],round((100*7/9)*.60+40))
+        self.assertEqual(s["recruiter_fit_score"],round((100*7/9)*.30+(100*6/9)*.35+
+                         s["human_quality_score"]*.20+15))
+        self.assertEqual(s["internal_ats_score"],round(s["compatibility_score"]*.70+s["human_quality_score"]*.30))
+
     def test_auth_and_queue_isolation(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder)
@@ -129,7 +170,7 @@ class Profile2Tests(unittest.TestCase):
                 repaired=manual.as_profile2(manual._load_state)["jobs"][key]
                 self.assertEqual(repaired["status"],"PENDING")
                 self.assertIsNone(repaired["pdf_path"])
-                self.assertEqual(repaired["profile2_workflow_version"],4)
+                self.assertEqual(repaired["profile2_workflow_version"],5)
 
     def test_partial_jd_is_held_not_rendered(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(manual,"STATE_DIR",Path(folder)):

@@ -230,10 +230,17 @@ def prepare(
     debug_title=None,
     external_id=None,
     limit=None,
+    profile_adapter=None,
+    profile_artifact_dir=None,
 ):
-    """Prepare a resume for every FINAL_JD_VERIFIED job; never submit applications."""
+    """Prepare a resume for every FINAL_JD_VERIFIED job; never submit applications.
+
+    A profile adapter supplies the candidate's private master and renderer only.
+    The verified job, manifest, queue and production writer/scorer contracts
+    remain shared. The original default path is unchanged.
+    """
     report = json.loads(Path(report_path).read_text(encoding="utf-8"))
-    profile = load_profile()
+    profile = load_profile() if profile_adapter is None else None
     manifest = []
     matched = 0
     priority = {
@@ -276,6 +283,14 @@ def prepare(
             tailoring_mode=raw.get("tailoring_mode"),
         )
         print(f"START {job.company} | {job.title} | FINAL_JD_VERIFIED", flush=True)
+
+        if profile_adapter is not None:
+            # The second profile has a user-uploaded PDF master, not the
+            # default Word master. Never load the original candidate's facts.
+            result=profile_adapter(raw,Path(profile_artifact_dir))
+            manifest.append({**raw,"company":job.company,"title":job.title,
+                             "eligibility":elig,"application_status":"NOT_STARTED",**result})
+            continue
 
         audit_history = []
         resume = None

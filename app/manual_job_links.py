@@ -677,6 +677,13 @@ def run_shared_resume_pipeline(
         "eligibility_filters_bypassed": True,
         "results": [{"action": "FINAL_JD_VERIFIED", "job": raw, "eligibility": _bypass_eligibility()}],
     }, indent=2), encoding="utf-8")
+    if _profile2.get():
+        from app.profile2_resume import prepare_profile2_resume
+        rows=batch_prepare.prepare(str(report),str(manifest),external_id=key,limit=1,
+            profile_adapter=prepare_profile2_resume,profile_artifact_dir=artifact_dir)
+        if not rows:
+            raise RuntimeError("Shared resume pipeline returned no result for Profile 2.")
+        return rows[0]
     old_draft, old_final = batch_prepare.DRAFT_RESUME_DIR, batch_prepare.FINAL_RESUME_DIR
     with _PREPARE_LOCK:
         try:
@@ -936,8 +943,7 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
         state["jobs"][key] = row
         _save_state(state)
         if _profile2.get():
-            from app.profile2_resume import prepare_profile2_resume
-            result = preserve_best(prepare_profile2_resume(raw, _artifact_dir()))
+            result = preserve_best(run_shared_resume_pipeline(raw,artifact_dir=_artifact_dir(),work_dir=_work_dir()))
         else:
             result = run_shared_resume_pipeline(raw)
         row.update({

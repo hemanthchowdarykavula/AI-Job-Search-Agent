@@ -105,7 +105,7 @@ def jd_richness(job, coverage_plan: dict) -> dict:
     }
 
 
-def determine_tailoring_policy(job, coverage_plan: dict) -> dict:
+def determine_tailoring_policy(job, coverage_plan: dict, *, employer_counts=None) -> dict:
     """Choose the JD-tailoring strength while preserving truthful history.
 
     Zero meaningful JD targets use the unchanged master fallback. For nonzero
@@ -141,7 +141,7 @@ def determine_tailoring_policy(job, coverage_plan: dict) -> dict:
             mode = MODE_FULL
             reason = "Rich, detailed JD; fully tailor Fidelity while retaining master-backed Cigna/Target history, cloud locks, and layout."
 
-    return {
+    result = {
         "mode": mode,
         "reason": reason,
         "richness": richness,
@@ -166,6 +166,25 @@ def determine_tailoring_policy(job, coverage_plan: dict) -> dict:
         },
         "historical_ai_policy": "AI-era technologies are allowed only in Fidelity when JD-supported",
     }
+
+    if employer_counts:
+        names=list(employer_counts)
+        if mode == MODE_MASTER:
+            retention=dict(employer_counts)
+        else:
+            # Same retention fractions as the original (6/7 light, 5/7
+            # moderate/strong/full), applied to the uploaded employer counts.
+            numerator=6 if mode == MODE_LIGHT else 5
+            retention={name:(0 if i==0 else math.ceil(count*numerator/7))
+                       for i,(name,count) in enumerate(employer_counts.items())}
+        result.update(
+            reason=result["reason"].replace("Fidelity", "current employer").replace("Cigna/Target", "historical employers"),
+            minimum_master_bullets_retained=retention,
+            employer_tailoring_policy={name:("primary_jd_tailored_current_employer" if i==0
+                        else "master_backed_history_light_alignment_only") for i,name in enumerate(names)},
+            historical_ai_policy="AI-era technologies only in roles with dated master-backed evidence",
+        )
+    return result
 
 
 def minimum_skill_rows(master_skill_row_count: int, policy: dict) -> int:

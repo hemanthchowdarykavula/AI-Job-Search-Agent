@@ -289,6 +289,34 @@ def _new_metric_findings(by_company, master, zero_target_master):
     return findings
 
 
+def score_resume_content(*, keyword_coverage, experience_coverage, title_alignment,
+                         section_score, bullet_count_score, bullets, zero_target_master=False):
+    """Single production scoring implementation for every candidate profile.
+    Coverage inputs come from that candidate's verified JD and rendered content.
+    """
+    repeated_phrases, repeated_openings = _repetition_findings(bullets)
+    repetition_score = max(
+        40, 100 - min(35, len(repeated_phrases) * 7)
+        - min(20, sum(value - 4 for value in repeated_openings.values()) * 4),
+    )
+    readability_score = _readability_score(bullets, repetition_score)
+    accomplishment_score = 90 if zero_target_master else 88
+    human_quality_score = round(readability_score*.45 + repetition_score*.25
+                                + accomplishment_score*.15 + bullet_count_score*.15)
+    compatibility_score = (round(keyword_coverage*.60 + title_alignment*.15
+                               + section_score*.10 + bullet_count_score*.10 + 5)
+                           if keyword_coverage is not None else None)
+    recruiter_fit_score = (round(keyword_coverage*.30 + experience_coverage*.35
+                               + human_quality_score*.20 + title_alignment*.10
+                               + section_score*.05)
+                           if keyword_coverage is not None and experience_coverage is not None else None)
+    score = round(compatibility_score*.70 + human_quality_score*.30) if compatibility_score is not None else None
+    return {"internal_ats_score":score,"compatibility_score":compatibility_score,
+            "recruiter_fit_score":recruiter_fit_score,"human_quality_score":human_quality_score,
+            "readability_score":readability_score,"repetition_score":repetition_score,
+            "accomplishment_score":accomplishment_score,"repeated_phrases":repeated_phrases,
+            "repeated_opening_verbs":repeated_openings}
+
 def ats_audit(job, profile, resume_path):
     text = document_text(resume_path)
     low = _norm(text)
@@ -372,17 +400,19 @@ def ats_audit(job, profile, resume_path):
     temporal_violations = _temporal_credibility_violations(by_company)
     cloud_modes = employer_cloud_modes(job.description or "")
     cloud_violations = cloud_policy_violations(_experience_cloud_text(paragraphs), job.description or "")
-    repeated_phrases, repeated_openings = _repetition_findings(bullets)
-    repetition_score = max(
-        40,
-        100 - min(35, len(repeated_phrases) * 7) - min(20, sum(value - 4 for value in repeated_openings.values()) * 4),
-    )
-    readability_score = _readability_score(bullets, repetition_score)
-    accomplishment_score = 90 if zero_target_master else 88
-    human_quality_score = round(readability_score * 0.45 + repetition_score * 0.25 + accomplishment_score * 0.15 + bullet_count_score * 0.15)
-    compatibility_score = round(keyword_coverage * 0.60 + title_alignment * 0.15 + section_score * 0.10 + bullet_count_score * 0.10 + 5)
-    recruiter_fit_score = round(keyword_coverage * 0.30 + experience_coverage * 0.35 + human_quality_score * 0.20 + title_alignment * 0.10 + section_score * 0.05)
-    score = round(compatibility_score * 0.70 + human_quality_score * 0.30)
+    scoring = score_resume_content(keyword_coverage=keyword_coverage,
+        experience_coverage=experience_coverage,title_alignment=title_alignment,
+        section_score=section_score,bullet_count_score=bullet_count_score,
+        bullets=bullets,zero_target_master=zero_target_master)
+    score=scoring["internal_ats_score"]
+    compatibility_score=scoring["compatibility_score"]
+    recruiter_fit_score=scoring["recruiter_fit_score"]
+    human_quality_score=scoring["human_quality_score"]
+    readability_score=scoring["readability_score"]
+    repetition_score=scoring["repetition_score"]
+    accomplishment_score=scoring["accomplishment_score"]
+    repeated_phrases=scoring["repeated_phrases"]
+    repeated_openings=scoring["repeated_opening_verbs"]
 
     jd_specific_bullets = (
         sum(any(_contains(bullet, term) for term in must_cover_terms) for bullet in bullets)

@@ -959,12 +959,34 @@ def _call_responses_api(endpoint: str, key: str, model: str, prompt: dict, *, ca
     raise RuntimeError("OpenAI Responses API call failed without a response")
 
 
-def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None):
+def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None, *, profile_contract=None):
     key = os.getenv("OPENAI_API_KEY") or os.getenv("RESUME_LLM_API_KEY")
     if not key:
         return None
     endpoint = os.getenv("RESUME_LLM_ENDPOINT", "https://api.openai.com/v1/responses")
     model = os.getenv("RESUME_LLM_MODEL", DEFAULT_MODEL)
+    if profile_contract is not None:
+        # Reuse the production model, endpoint, response format, transport and
+        # cache. Only the candidate's factual prompt, schema and normalizer differ.
+        prompt=profile_contract["prompt"]
+        instructions=profile_contract["instructions"]
+        cache_key=_cache_key(model,{"profile_contract":profile_contract["name"],
+                                    "instructions":instructions,"prompt":prompt})
+        result=_read_cache(cache_key)
+        if result is None:
+            response=_call_responses_api(endpoint,key,model,prompt,cache_key=cache_key,
+                          request_kind=profile_contract.get("request_kind","profile_jd_tailored"),
+                          instructions=instructions)
+            text=_extract_output_text(response)
+            if not text:
+                raise RuntimeError("Resume LLM returned no output text")
+            result=json.loads(text)
+        if not isinstance(result,dict):
+            raise RuntimeError("Resume LLM returned a non-object payload")
+        accepted=profile_contract["validate"](result)
+        if accepted is not None:
+            _write_cache(cache_key,result)
+        return accepted
     prompt = build_prompt(job, profile, audit_feedback, coverage_plan)
     cache_key = _cache_key(model, prompt)
     cached = _read_cache(cache_key)
