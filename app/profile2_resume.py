@@ -25,7 +25,7 @@ from reportlab.pdfgen import canvas
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import Paragraph
 
-from app.ats_audit import ATS_TARGET, _contains
+from app.ats_audit import ATS_TARGET, HUMAN_QUALITY_TARGET, MIN_EXPERIENCE_DEPTH, _contains, _repetition_findings, _readability_score
 from app.jd_coverage_plan import build_coverage_plan
 from app.resume_generator import jd_skill_terms, safe_name
 
@@ -295,15 +295,32 @@ def prepare_profile2_resume(raw, artifact_dir, *, use_llm=True):
     exp_present=[t for t in terms if _contains(exptext,t)]
     coverage=round(100*len(present)/len(terms)) if terms else None
     exp_coverage=round(100*len(exp_present)/len(terms)) if terms else None
-    # Same 95% mechanical threshold as the main application path; truthful
-    # measured coverage, not a promised vendor ATS or recruiter decision.
-    score=coverage
-    audit={"passed":True,"strict_audit_passed":score is not None and score>=ATS_TARGET,
+    # Apply the same internal scoring weights as the original production audit,
+    # but evaluate this profile's actual content/bullet counts/section contract.
+    # Never report a vendor ATS score or imply unsupported experience.
+    bullets=[b for e in profile["experience"] for b in e["bullets"]]
+    counts_ok=[len(e["bullets"]) for e in profile["experience"]]==[len(e["bullets"]) for e in base["experience"]]
+    repeated, openings=_repetition_findings(bullets)
+    repetition=max(40,100-min(35,len(repeated)*7)-min(20,sum(n-4 for n in openings.values())*4))
+    readability=_readability_score(bullets,repetition)
+    accomplishment=90 if mode=="MASTER_RESUME_FALLBACK" else 88
+    bullet_score=100 if counts_ok else 60
+    human=round(readability*.45+repetition*.25+accomplishment*.15+bullet_score*.15)
+    title_tokens=[t for t in re.findall(r"[a-z]+",raw["title"].casefold()) if t not in {"senior","lead","ii","iii"}]
+    title_alignment=100 if all(t in text.casefold() for t in title_tokens) else 70
+    # Empty/partial JD scores are intentionally not presented as strong matches.
+    compatibility=round(coverage*.60+title_alignment*.15+100*.10+bullet_score*.10+5) if coverage is not None else None
+    score=round(compatibility*.70+human*.30) if compatibility is not None else None
+    fit=round(coverage*.30+exp_coverage*.35+human*.20+title_alignment*.10+100*.05) if coverage is not None else None
+    audit={"passed":counts_ok,"strict_audit_passed":score is not None and score>=ATS_TARGET
+           and coverage>=95 and not missing and exp_coverage>=MIN_EXPERIENCE_DEPTH
+           and human>=HUMAN_QUALITY_TARGET,
            "target":ATS_TARGET,"internal_ats_score":score,"keyword_coverage":coverage,
+           "recruiter_fit_score":fit,"human_quality_score":human,
            "experience_depth_coverage":exp_coverage,"missing_jd_keywords":missing,
            "quality_heuristics_are_advisory":True,"generation_source":mode,
            "generation_attempts":1 if mode=="JD_TAILORED_LLM" else 0,
-           "note":"Estimated required/material JD keyword coverage; not a vendor ATS score."}
+           "note":"Internal ATS and recruiter-fit estimates use the shared scoring weights, not vendor ATS results."}
     attempt=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     # Use existing manual queue safe key convention so Delete removes exactly
     # this job's files, not the other profile or another job.

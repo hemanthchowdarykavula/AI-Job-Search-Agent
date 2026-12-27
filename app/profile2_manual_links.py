@@ -39,11 +39,11 @@ def page():
     source = source.replace("<h1>Manual Job Links</h1>", "<h1>"+name+" · Manual Job Links</h1>")
     source = source.replace("uses the same production resume pipeline as Job Discovery.",
                             "generates a resume using this profile’s uploaded base and the verified job description.")
-    source = source.replace("No discovery filters · Same resume rules", "Profile 2 only · 95% keyword coverage target")
+    source = source.replace("No discovery filters · Same resume rules", "Profile 2 only · 95% ATS and job-fit target")
     source = source.replace("ATS resolution, JD quality gates, resume tailoring, validation, and formatting remain shared with production.",
-                            "ATS/JD verification is shared. Resume content, formatting, records and files are isolated to this profile. Scores estimate JD keyword coverage, not a vendor ATS result.")
-    source = source.replace("let meta=[ats(r),", "let audit=r.ats_audit||{};let score=audit.keyword_coverage;let meta=[ats(r),")
-    source = source.replace("Updated '+esc(nice(r.updated_at))+'</span>", """Updated '+esc(nice(r.updated_at))+'</span>'+(score!=null?'<span>JD coverage '+esc(score)+'% · Experience '+esc(audit.experience_depth_coverage??'—')+'%</span>':'')+(audit.missing_jd_keywords?.length?'<span>Missing: '+esc(audit.missing_jd_keywords.join(', '))+'</span>':'')+'""")
+                            "ATS/JD verification is shared. Resume content, formatting, records and files are isolated to this profile. ATS and fit scores are internal estimates, not vendor results. Low scores and missing terms are advisory, as in the original workflow.")
+    source = source.replace("let meta=[ats(r),", "let audit=r.ats_audit||{};let score=audit.internal_ats_score;let meta=[ats(r),")
+    source = source.replace("Updated '+esc(nice(r.updated_at))+'</span>", """Updated '+esc(nice(r.updated_at))+'</span>'+(score!=null?'<span>ATS '+esc(score)+'% · Fit '+esc(audit.recruiter_fit_score??'—')+'% · JD coverage '+esc(audit.keyword_coverage??'—')+'%</span>':'')+(audit.missing_jd_keywords?.length?'<span>Missing: '+esc(audit.missing_jd_keywords.join(', '))+'</span>':'')+'""")
     return HTMLResponse(source, headers={"Cache-Control":"no-store"})
 
 @router.get("/api/manual-links")
