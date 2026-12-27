@@ -4,7 +4,8 @@ import os
 import re
 from urllib.parse import urlsplit, urljoin
 
-VERSION = 3
+VERSION = 4
+LEGACY_REPAIR_VERSION = 3
 OVERRIDES_VAR = "PROFILE2_VERIFIED_JOB_OVERRIDES_JSON"
 
 
@@ -112,7 +113,7 @@ def requeue_verified_repairs(manual):
     changed = False
     for row in state["jobs"].values():
         if (row.get("application_status") == "SUBMITTED_CONFIRMED"
-                or row.get("profile2_workflow_version", 0) >= VERSION
+                or row.get("profile2_workflow_version", 0) >= LEGACY_REPAIR_VERSION
                 or not verified_override(row.get("submitted_url"))):
             continue
         row.update(status="PENDING", next_action=None, description="",
@@ -124,3 +125,29 @@ def requeue_verified_repairs(manual):
     if changed:
         manual._save_state(state)
         print("PROFILE2 verified-job repair queued", flush=True)
+
+
+def requeue_score_optimization(manual):
+    """One-time optimization of previously generated, unapplied below-target
+    records. Reuse their complete verified JD and preserve prior PDFs/scores
+    until a better validated result is available.
+    """
+    state = manual._load_state()
+    changed = 0
+    for row in state["jobs"].values():
+        audit = row.get("ats_audit") or {}
+        ats = audit.get("internal_ats_score")
+        fit = audit.get("recruiter_fit_score")
+        if (row.get("application_status") == "SUBMITTED_CONFIRMED"
+                or row.get("status") != "READY_TO_APPLY"
+                or row.get("profile2_workflow_version",0) >= VERSION
+                or not row.get("description_complete") or not row.get("description")
+                or (isinstance(ats,(int,float)) and isinstance(fit,(int,float)) and ats>=95 and fit>=95)):
+            continue
+        row.update(status="PENDING", next_action=None, error=None,
+                   profile2_score_optimization=True, profile2_workflow_version=VERSION,
+                   updated_at=manual._now())
+        changed += 1
+    if changed:
+        manual._save_state(state)
+        print(f"PROFILE2 score optimization queued | jobs={changed}",flush=True)

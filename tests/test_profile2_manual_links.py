@@ -129,7 +129,7 @@ class Profile2Tests(unittest.TestCase):
                 repaired=manual.as_profile2(manual._load_state)["jobs"][key]
                 self.assertEqual(repaired["status"],"PENDING")
                 self.assertIsNone(repaired["pdf_path"])
-                self.assertEqual(repaired["profile2_workflow_version"],3)
+                self.assertEqual(repaired["profile2_workflow_version"],4)
 
     def test_partial_jd_is_held_not_rendered(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(manual,"STATE_DIR",Path(folder)):
@@ -160,3 +160,99 @@ class Profile2Tests(unittest.TestCase):
             self.assertEqual(result["ats_audit"]["keyword_coverage"],67)
             self.assertEqual(result["ats_audit"]["missing_jd_keywords"],["Team management"])
             self.assertIsNotNone(result["ats_audit"]["internal_ats_score"])
+
+    def test_score_optimizer_uses_feedback_and_selects_balanced_best(self):
+        from app.profile2_resume import _audit_profile
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ,{"PROFILE2_BASE_RESUME_JSON":json.dumps(fixture())}):
+            raw={"external_id":"manual:scoretest","company":"Example Employer","title":"Data Engineer",
+                 "description":"Required Python, SQL, experience with ETL.","description_complete":True}
+            rewrite=(*_validate_rewrite(fixture(),generated()),1)
+            scores=iter([(90,85),(93,89),(94,86)])
+            def simulated_audit(*args):
+                audit=_audit_profile(*args)
+                ats,fit=next(scores)
+                audit.update(internal_ats_score=ats,recruiter_fit_score=fit,both_targets_met=False)
+                return audit
+            with patch("app.profile2_resume._llm_full_resume",return_value=rewrite) as generator, patch("app.profile2_resume._audit_profile",side_effect=simulated_audit):
+                result=prepare_profile2_resume(raw,Path(folder))
+            self.assertEqual(result["next_action"],"READY_TO_APPLY")
+            audit=result["ats_audit"]
+            self.assertEqual((audit["internal_ats_score"],audit["recruiter_fit_score"]),(93,89))
+            self.assertEqual(audit["generation_attempts"],3)
+            self.assertEqual(generator.call_count,3)
+            self.assertEqual(generator.call_args_list[1].kwargs["feedback"]["previous_ats_score"],90)
+            self.assertEqual(generator.call_args_list[2].kwargs["feedback"]["previous_job_fit_score"],89)
+            self.assertTrue(Path(result["pdf_path"]).is_file())
+            self.assertEqual(audit["optimization_history"][-1]["status"],"NOT_IMPROVED")
+
+    def test_score_optimizer_does_not_force_95_for_missing_experience(self):
+        raw={"external_id":"manual:scoretest","company":"Example Employer","title":"Data Engineer",
+             "description":"Required Python, SQL and Kubernetes.","description_complete":True}
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ,{"PROFILE2_BASE_RESUME_JSON":json.dumps(fixture())}):
+            rewrite=(*_validate_rewrite(fixture(),generated()),1)
+            with patch("app.profile2_resume._llm_full_resume",return_value=rewrite) as generator:
+                result=prepare_profile2_resume(raw,Path(folder))
+            audit=result["ats_audit"]
+            self.assertLess(audit["internal_ats_score"],95)
+            self.assertLess(audit["recruiter_fit_score"],95)
+            self.assertIn("Kubernetes",audit["not_documented_in_base"])
+            self.assertEqual(audit["optimization_result"],"BEST_VERIFIED_RESUME_BELOW_TARGET")
+            self.assertEqual(generator.call_count,3)
+            self.assertTrue(Path(result["pdf_path"]).is_file())
+
+    def test_score_optimizer_stops_if_real_targets_are_met(self):
+        raw={"external_id":"manual:scoretest","company":"Example Employer","title":"Data Engineer",
+             "description":"Requirements: Python and SQL.","description_complete":True}
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ,{"PROFILE2_BASE_RESUME_JSON":json.dumps(fixture())}):
+            rewrite=(*_validate_rewrite(fixture(),generated()),1)
+            with patch("app.profile2_resume._llm_full_resume",return_value=rewrite) as generator:
+                result=prepare_profile2_resume(raw,Path(folder))
+            self.assertTrue(result["ats_audit"]["both_targets_met"])
+            self.assertGreaterEqual(result["ats_audit"]["internal_ats_score"],95)
+            self.assertGreaterEqual(result["ats_audit"]["recruiter_fit_score"],95)
+            self.assertEqual(generator.call_count,1)
+
+    def test_score_migration_requeues_only_unapplied_below_target(self):
+        from app.profile2_job_resolution import requeue_score_optimization, VERSION
+        with tempfile.TemporaryDirectory() as folder, patch.object(manual,"STATE_DIR",Path(folder)):
+            added=manual.as_profile2(manual.add_links,["https://example.com/job/1","https://example.com/job/2","https://example.com/job/3"])
+            state=manual.as_profile2(manual._load_state)
+            for row in state["jobs"].values():
+                row.update(status="READY_TO_APPLY",description="Verified JD",description_complete=True,
+                           description_usable=True,pdf_path="previous.pdf",profile2_workflow_version=3,
+                           ats_audit={"internal_ats_score":86,"recruiter_fit_score":77})
+            state["jobs"][added[1]["key"]]["application_status"]="SUBMITTED_CONFIRMED"
+            state["jobs"][added[2]["key"]]["ats_audit"]={"internal_ats_score":96,"recruiter_fit_score":95}
+            manual.as_profile2(manual._save_state,state)
+            manual.as_profile2(requeue_score_optimization,manual)
+            rows=manual.as_profile2(manual._load_state)["jobs"]
+            self.assertEqual(rows[added[0]["key"]]["status"],"PENDING")
+            self.assertEqual(rows[added[0]["key"]]["pdf_path"],"previous.pdf")
+            self.assertEqual(rows[added[0]["key"]]["profile2_workflow_version"],VERSION)
+            self.assertEqual(rows[added[1]["key"]]["status"],"READY_TO_APPLY")
+            self.assertEqual(rows[added[2]["key"]]["status"],"READY_TO_APPLY")
+
+    def test_optimization_keeps_existing_validated_pdf_if_new_draft_worse(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            with patch.object(manual,"STATE_DIR",root):
+                url="https://example.com/jobs/123"
+                key=manual.as_profile2(manual.add_links,[url])[0]["key"]
+                state=manual.as_profile2(manual._load_state)
+                old=root/"old.pdf"; old.write_bytes(b"existing artifact")
+                row=state["jobs"][key]
+                row.update(status="PENDING",description="Verified complete job description",
+                           description_complete=True,description_usable=True,company="Example Employer",
+                           title="Data Engineer",company_verified=True,title_verified=True,
+                           pdf_path=str(old),resume_path=str(old),profile2_score_optimization=True,
+                           ats_audit={"internal_ats_score":91,"recruiter_fit_score":83,"generation_source":"JD_TAILORED_LLM"})
+                manual.as_profile2(manual._save_state,state)
+                worse={"next_action":"READY_TO_APPLY","pdf_path":"new.pdf","resume_path":"new.pdf",
+                       "ats_audit":{"internal_ats_score":92,"recruiter_fit_score":79,
+                                    "generation_attempts":3,"optimization_history":[]}}
+                with patch("app.profile2_resume.prepare_profile2_resume",return_value=worse):
+                    result=manual.as_profile2(manual.process_job,key)
+                self.assertEqual(result["status"],"READY_TO_APPLY")
+                self.assertEqual(result["pdf_path"],str(old))
+                self.assertEqual(result["ats_audit"]["recruiter_fit_score"],83)
+                self.assertEqual(result["ats_audit"]["optimization_result"],"PREVIOUS_BEST_RETAINED")

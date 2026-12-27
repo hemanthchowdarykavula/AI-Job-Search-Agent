@@ -740,6 +740,33 @@ def _get(key: str) -> tuple[dict, dict]:
 
 def process_job(key: str, force_refetch: bool = False) -> dict:
     state, row = _get(key)
+    previous = dict(row) if (_profile2.get() and row.get("profile2_score_optimization")
+                            and row.get("pdf_path") and Path(row["pdf_path"]).is_file()) else None
+    def preserve_best(result):
+        if not previous:
+            return result
+        from app.profile2_resume import audit_rank
+        old_audit=previous.get("ats_audit") or {}
+        new_audit=result.get("ats_audit") or {}
+        if (result.get("next_action")=="READY_TO_APPLY" and
+                audit_rank(new_audit)>=audit_rank(old_audit)):
+            return result
+        # Keep the previously validated file and measured score when a refresh
+        # cannot improve it. Do not silently replace it with a worse version.
+        old=dict(old_audit)
+        for field in ("optimization_history","generation_attempts","optimization_limit",
+                      "not_documented_in_base","needs_verified_experience","supported_rewrite_opportunities"):
+            if field in new_audit:
+                old[field]=new_audit[field]
+        old["optimization_result"]="PREVIOUS_BEST_RETAINED"
+        old["both_targets_met"]=bool((old.get("internal_ats_score") or 0)>=95 and (old.get("recruiter_fit_score") or 0)>=95)
+        old["target_status"]="TARGET_MET" if old["both_targets_met"] else "BELOW_TARGET"
+        old["optimization_note"]="Earlier validated resume retained because the new attempt did not improve both-score ranking."
+        return {"next_action":"READY_TO_APPLY","pdf_path":previous["pdf_path"],
+                "resume_path":previous.get("resume_path") or previous["pdf_path"],
+                "ats_audit":old,"artifact_validation":previous.get("artifact_validation"),
+                "resume_tailoring_policy":previous.get("resume_tailoring_policy")}
+
     row["status"] = "FETCHING_JD" if force_refetch or not row.get("description_usable") else "GENERATING_RESUME"
     row["error"] = None
     row["updated_at"] = _now()
@@ -910,7 +937,7 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
         _save_state(state)
         if _profile2.get():
             from app.profile2_resume import prepare_profile2_resume
-            result = prepare_profile2_resume(raw, _artifact_dir())
+            result = preserve_best(prepare_profile2_resume(raw, _artifact_dir()))
         else:
             result = run_shared_resume_pipeline(raw)
         row.update({
@@ -934,11 +961,20 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
                 (row.get("ats_audit") or {}).get("internal_ats_score"),
                 (row.get("ats_audit") or {}).get("recruiter_fit_score")), flush=True)
     except Exception as exc:
-        if _profile2.get():
-            row.update(pdf_path=None, resume_path=None, resume_source_label=None)
-        row["status"] = "JD_FETCH_FAILED" if not row.get("description_usable") else "HOLD_RESUME_ERROR"
-        row["error"] = str(exc)
+        if previous:
+            restored=preserve_best({"next_action":"HOLD_RESUME_ERROR","error":str(exc)})
+            row.update(status="READY_TO_APPLY",next_action="READY_TO_APPLY",
+                       pdf_path=restored["pdf_path"],resume_path=restored["resume_path"],
+                       ats_audit=restored["ats_audit"],artifact_validation=restored["artifact_validation"],
+                       resume_tailoring_policy=restored["resume_tailoring_policy"],error=None)
+        else:
+            if _profile2.get():
+                row.update(pdf_path=None, resume_path=None, resume_source_label=None)
+            row["status"] = "JD_FETCH_FAILED" if not row.get("description_usable") else "HOLD_RESUME_ERROR"
+            row["error"] = str(exc)
         row["updated_at"] = _now()
+    if _profile2.get():
+        row.pop("profile2_score_optimization",None)
     state = _load_state()
     if key in state["jobs"]:
         prior = state["jobs"][key]

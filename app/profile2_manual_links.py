@@ -20,8 +20,9 @@ def recover():
         load_base()
     except RuntimeError:
         return
-    from app.profile2_job_resolution import requeue_verified_repairs
+    from app.profile2_job_resolution import requeue_verified_repairs, requeue_score_optimization
     manual.as_profile2(requeue_verified_repairs, manual)
+    manual.as_profile2(requeue_score_optimization, manual)
     manual.as_profile2(manual._recover_interrupted_jobs)
 
 @router.get("/manual-links", response_class=HTMLResponse)
@@ -43,14 +44,14 @@ def page():
                             "generates a resume using this profile’s uploaded base and the verified job description.")
     source = source.replace("No discovery filters · Same resume rules", "Profile 2 only · 95% ATS and job-fit target")
     source = source.replace("ATS resolution, JD quality gates, resume tailoring, validation, and formatting remain shared with production.",
-                            "ATS/JD verification is shared. Resume content, formatting, records and files are isolated to this profile. ATS and fit scores are internal estimates, not vendor results. Low scores and missing terms are advisory, as in the original workflow.")
+                            "ATS/JD verification is shared. Resume content, formatting, records and files are isolated to this profile. ATS and fit scores are internal estimates, not vendor results. The generator reviews up to three drafts against both 95% targets. Below-target scores are shown honestly, with missing evidence; the best verified resume stays available.")
     source = source.replace("let meta=[ats(r),", "let audit=r.ats_audit||{};let score=audit.internal_ats_score;let meta=[ats(r),")
-    source = source.replace("Updated '+esc(nice(r.updated_at))+'</span>", """Updated '+esc(nice(r.updated_at))+'</span>'+(score!=null?'<span>ATS '+esc(score)+'% · Fit '+esc(audit.recruiter_fit_score??'—')+'% · JD coverage '+esc(audit.keyword_coverage??'—')+'%</span>':'')+(audit.missing_jd_keywords?.length?'<span>Missing: '+esc(audit.missing_jd_keywords.join(', '))+'</span>':'')+'""")
+    source = source.replace("Updated '+esc(nice(r.updated_at))+'</span>", """Updated '+esc(nice(r.updated_at))+'</span>'+(score!=null?'<span>ATS '+esc(score)+'% · Fit '+esc(audit.recruiter_fit_score??'—')+'% · JD coverage '+esc(audit.keyword_coverage??'—')+'%</span><span class="score-target">'+(audit.both_targets_met?'95% targets met':'Below 95% target')+(audit.generation_attempts?' · '+esc(audit.generation_attempts)+' draft attempt(s)':'')+'</span>':'')+(audit.missing_jd_keywords?.length?'<span>Missing: '+esc(audit.missing_jd_keywords.join(', '))+'</span>':'')+(audit.needs_verified_experience?.length?'<span>Experience to verify: '+esc(audit.needs_verified_experience.join(', '))+'</span>':'')+'""")
     # Distinguish an application form from a posting when the latter is the
     # only destination available. A retry cannot silently substitute the base.
     source = source.replace('rel="noopener">Open Job</a>', 'rel="noopener">\'+(r.application_url?"Open Application":"Open Job Posting")+\'</a>')
     source = source.replace("""href="'+esc(r.url)+'" """.rstrip(), """href="'+esc(r.application_url||r.job_detail_url||r.url)+'" """.rstrip())
-    source = source.replace('<div class="menu"><button class="btn deleteBtn"', '<div class="menu">\'+(!applied?\'<button class="btn" data-retry="\'+esc(r.key)+\'">Regenerate Resume</button>\':\'\')+(r.job_detail_url?\'<a class="btn" target="_blank" rel="noopener" href="\'+esc(r.job_detail_url)+\'">View Job Posting</a>\':\'\')+\'<button class="btn deleteBtn"')
+    source = source.replace('<div class="menu"><button class="btn deleteBtn"', '<div class="menu">\'+(!applied?\'<button class="btn" data-retry="\'+esc(r.key)+\'">Optimize Resume</button>\':\'\')+(r.job_detail_url?\'<a class="btn" target="_blank" rel="noopener" href="\'+esc(r.job_detail_url)+\'">View Job Posting</a>\':\'\')+\'<button class="btn deleteBtn"')
     source = source.replace("""<button class="btn primary" data-retry="'+esc(r.key)+'">↻ Retry</button>""", '<button class="btn primary" data-retry="\'+esc(r.key)+\'">↻ Retry</button>\'+(r.company_verified&&r.title_verified&&!r.description_complete?\'<button class="btn" data-paste-jd="\'+esc(r.key)+\'">Paste Full JD</button>\':\'\')+\'')
     source = source.replace('  let retry=e.target.closest("[data-retry]");', """  let paste=e.target.closest("[data-paste-jd]");
   if(paste){
@@ -91,7 +92,19 @@ def process(key: str, force_refetch: bool=False):
 
 @router.post("/api/manual-links/{key:path}/retry")
 def retry(key: str, background_tasks: BackgroundTasks):
-    return manual.as_profile2(manual.api_retry,key,background_tasks)
+    def queue():
+        state,row=manual._get(key)
+        if (row.get("status")=="READY_TO_APPLY" and row.get("description_complete")
+                and row.get("description") and row.get("application_status")!="SUBMITTED_CONFIRMED"):
+            from app.profile2_job_resolution import VERSION
+            row.update(status="PENDING",next_action=None,error=None,
+                       profile2_score_optimization=True,profile2_workflow_version=VERSION,updated_at=manual._now())
+            state["jobs"][key]=row
+            manual._save_state(state)
+            background_tasks.add_task(manual.as_profile2,manual.process_jobs,[key])
+            return {"ok":True,"job":manual._public(row),"queued":True}
+        return manual.api_retry(key,background_tasks)
+    return manual.as_profile2(queue)
 
 @router.post("/api/manual-links/{key:path}/full-jd")
 def full_jd(key: str, body: manual.ManualEdit, background_tasks: BackgroundTasks):
