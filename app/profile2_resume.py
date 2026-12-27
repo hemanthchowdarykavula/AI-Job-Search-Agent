@@ -188,6 +188,8 @@ def _safe_rewrite(source, candidate, evidence=None, *, summary=False, current=Fa
     """Permit meaningful reframing, while preserving figures and source facts."""
     if not isinstance(candidate, str) or not candidate.strip() or "\n" in candidate:
         return False
+    if _norm(source)==_norm(candidate):
+        return True
     if not (0.55 * len(source) <= len(candidate) <= (1.22 if current else 1.15) * len(source)):
         return False
     if _nums(source) != _nums(candidate):
@@ -200,7 +202,8 @@ def _safe_rewrite(source, candidate, evidence=None, *, summary=False, current=Fa
         return False
     if OLDER_EMPLOYER_AI_PATTERN.search(candidate) and not OLDER_EMPLOYER_AI_PATTERN.search(evidence):
         return False
-    if any(not _match_term(evidence, term) for term in jd_skill_terms(candidate)):
+    if any(not _match_term(evidence, term) and term not in jd_skill_terms(evidence)
+           for term in jd_skill_terms(candidate)):
         return False
     # Never invent direct reports, people management or responsibility for
     # teams/budgets; the JD may be a management role, but the base may not be.
@@ -224,17 +227,21 @@ def _validate_rewrite(base, result, policy=None):
     evidence = " ".join([base["summary"], *[s for v in base["skills"].values() for s in v],
                          *[b for e in base["experience"] for b in e["bullets"]]])
     if not _safe_rewrite(base["summary"], summary, evidence, summary=True):
-        return None
-    if _norm(summary) == _norm(base["summary"]):
-        return None
+        # Like the original production policy, retain the authoritative
+        # summary if a proposed change is unsafe. A real, accepted experience
+        # rewrite is still mandatory; no unchanged base-resume substitution.
+        summary=base["summary"]
+        print("PROFILE2 summary retained: generated wording failed source validation",flush=True)
     roles=result.get("experience")
     if not isinstance(roles,list) or len(roles)!=len(base["experience"]):
+        print("PROFILE2 rewrite rejected: role count",flush=True)
         return None
     reviewed=[]
     floors=(policy or {}).get("minimum_master_bullets_retained",{})
     for i,(source,role) in enumerate(zip(base["experience"],roles)):
         bullets=role.get("bullets") if isinstance(role,dict) else None
         if not isinstance(bullets,list) or len(bullets)!=len(source["bullets"]):
+            print(f"PROFILE2 rewrite rejected: role {i+1} bullet count",flush=True)
             return None
         # The current role may draw on documented work across its own project;
         # historical roles use the original specific bullet only.
@@ -248,6 +255,7 @@ def _validate_rewrite(base, result, policy=None):
         for j in changed[max(0,len(safe)-floor):]:
             safe[j]=source["bullets"][j]
         if i==0 and all(_norm(old)==_norm(new) for old,new in zip(source["bullets"],safe)):
+            print("PROFILE2 current-role rewrite rejected: no source-backed changed bullet",flush=True)
             return None
         reviewed.append(safe)
     return summary,reviewed
@@ -339,7 +347,7 @@ def _llm_full_resume(raw, base, terms, *, attempt=1, feedback=None, source_requi
     job=SimpleNamespace(company=raw["company"],title=raw["title"],description=raw["description"])
     try:
         accepted=generate_with_llm(job,coverage_plan=plan,profile_contract={
-            "name":"profile2_shared_production_v5","prompt":prompt,"instructions":instructions,
+            "name":"profile2_shared_production_v6","prompt":prompt,"instructions":instructions,
             "validate":validate,"request_kind":"profile2_shared_production"})
         if accepted is None:
             print(f"PROFILE2 rewrite validation rejected attempt {attempt}",flush=True)

@@ -4,7 +4,7 @@ import os
 import re
 from urllib.parse import urlsplit, urljoin
 
-VERSION = 5
+VERSION = 6
 LEGACY_REPAIR_VERSION = 3
 OVERRIDES_VAR = "PROFILE2_VERIFIED_JOB_OVERRIDES_JSON"
 

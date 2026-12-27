@@ -53,6 +53,17 @@ class Profile2Tests(unittest.TestCase):
             self.assertLess(result["ats_audit"]["keyword_coverage"],95)
             self.assertTrue(Path(result["pdf_path"]).is_file())
 
+    def test_unsafe_summary_does_not_discard_valid_tailored_experience(self):
+        base=fixture()
+        result=generated()
+        result["summary"]="Engineering Manager with 25 years of direct reports."
+        accepted=_validate_rewrite(base,result)
+        self.assertIsNotNone(accepted)
+        self.assertEqual(accepted[0],base["summary"])
+        self.assertNotEqual(accepted[1][0],base["experience"][0]["bullets"])
+        result["experience"][0]["bullets"]=base["experience"][0]["bullets"]
+        self.assertIsNone(_validate_rewrite(base,result))
+
     def test_shared_production_model_uses_only_profile2_master(self):
         from app.profile2_resume import _llm_full_resume
         from app import llm_resume_writer as writer
@@ -170,7 +181,7 @@ class Profile2Tests(unittest.TestCase):
                 repaired=manual.as_profile2(manual._load_state)["jobs"][key]
                 self.assertEqual(repaired["status"],"PENDING")
                 self.assertIsNone(repaired["pdf_path"])
-                self.assertEqual(repaired["profile2_workflow_version"],5)
+                self.assertEqual(repaired["profile2_workflow_version"],6)
 
     def test_partial_jd_is_held_not_rendered(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(manual,"STATE_DIR",Path(folder)):
