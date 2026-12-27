@@ -747,7 +747,12 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
     _save_state(state)
     try:
         if force_refetch or not row.get("description_usable") or not row.get("description"):
-            raw = fetch_manual_job(row.get("submitted_url") or row.get("url"))
+            if _profile2.get():
+                from app.profile2_job_resolution import resolve
+                import sys
+                raw = resolve(row.get("submitted_url") or row.get("url"), sys.modules[__name__])
+            else:
+                raw = fetch_manual_job(row.get("submitted_url") or row.get("url"))
             if not force_refetch:
                 for field in ("location", "employment_type"):
                     if row.get(field):
@@ -780,6 +785,14 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
                 "company_source": row.get("company_source") or "manual_state",
                 "title_verified": row.get("title_verified", _has_verified_job_title(row.get("title"))),
             }
+        if _profile2.get():
+            from app.profile2_job_resolution import VERSION
+            row["profile2_workflow_version"] = VERSION
+            for field in ("application_url", "job_detail_url"):
+                if field in raw:
+                    row[field] = raw[field]
+                elif force_refetch:
+                    row.pop(field, None)
         print(
             "MANUAL JD QUALITY | company={} | company_source={} | title={} | title_verified={} | "
             "provider={} | metadata_source={} | jd_source={} | chars={} | complete={} | usable={}".format(
@@ -806,6 +819,9 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
         elif raw.get("company_verified") is False or _clean_company_label(raw.get("company")) in {"", "Company"}:
             ignore_status = "IGNORED_INCOMPLETE_JOB"
             ignore_reason = "The employer identity could not be verified from the supplied/resolved page."
+        elif _profile2.get() and not raw.get("description_complete"):
+            ignore_status = "HOLD_INCOMPLETE_JD"
+            ignore_reason = "The full job description could not be verified. Retry or paste the complete JD from the exact job posting; no base-resume substitute was generated."
         else:
             ignore_status = None
             ignore_reason = None
@@ -816,7 +832,7 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
                 "next_action": ignore_status,
                 "company": _clean_company_label(raw.get("company")) or "",
                 "title": _clean_job_title(raw.get("title")) or "",
-                "description": "",
+                "description": raw.get("description", "") if _profile2.get() else "",
                 "description_usable": bool(raw.get("description_usable")),
                 "description_complete": bool(raw.get("description_complete")),
                 "source": raw.get("source") or row.get("source") or "manual_link",
@@ -833,6 +849,9 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
                 "ignore_reason": ignore_reason,
                 "updated_at": _now(),
             })
+            if _profile2.get():
+                row.update(pdf_path=None, resume_path=None, ats_audit=None,
+                           resume_source_label=None, requisition_id=raw.get("requisition_id"))
             state = _load_state()
             if key in state["jobs"]:
                 state["jobs"][key] = row
@@ -900,13 +919,23 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
             "resume_path": result.get("resume_path"),
             "pdf_path": result.get("pdf_path"),
             "resume_tailoring_policy": result.get("resume_tailoring_policy"),
-            "resume_source_label": "MASTER_RESUME_FALLBACK" if not raw.get("description_complete") else "JD_TAILORED",
+            "resume_source_label": ((result.get("ats_audit") or {}).get("generation_source")
+                                    if _profile2.get() else
+                                    ("MASTER_RESUME_FALLBACK" if not raw.get("description_complete") else "JD_TAILORED")),
             "ats_audit": result.get("ats_audit"),
             "artifact_validation": result.get("artifact_validation"),
             "error": None if result.get("next_action") == "READY_TO_APPLY" else (result.get("ats_audit") or {}).get("error"),
             "updated_at": _now(),
         })
+        if _profile2.get():
+            row["error"] = row["error"] or result.get("error") or (result.get("artifact_validation") or {}).get("reason")
+            print("PROFILE2 generation | key={} | status={} | mode={} | ats={} | fit={}".format(
+                key, row["status"], row["resume_source_label"],
+                (row.get("ats_audit") or {}).get("internal_ats_score"),
+                (row.get("ats_audit") or {}).get("recruiter_fit_score")), flush=True)
     except Exception as exc:
+        if _profile2.get():
+            row.update(pdf_path=None, resume_path=None, resume_source_label=None)
         row["status"] = "JD_FETCH_FAILED" if not row.get("description_usable") else "HOLD_RESUME_ERROR"
         row["error"] = str(exc)
         row["updated_at"] = _now()

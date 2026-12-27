@@ -20,6 +20,8 @@ def recover():
         load_base()
     except RuntimeError:
         return
+    from app.profile2_job_resolution import requeue_verified_repairs
+    manual.as_profile2(requeue_verified_repairs, manual)
     manual.as_profile2(manual._recover_interrupted_jobs)
 
 @router.get("/manual-links", response_class=HTMLResponse)
@@ -44,6 +46,31 @@ def page():
                             "ATS/JD verification is shared. Resume content, formatting, records and files are isolated to this profile. ATS and fit scores are internal estimates, not vendor results. Low scores and missing terms are advisory, as in the original workflow.")
     source = source.replace("let meta=[ats(r),", "let audit=r.ats_audit||{};let score=audit.internal_ats_score;let meta=[ats(r),")
     source = source.replace("Updated '+esc(nice(r.updated_at))+'</span>", """Updated '+esc(nice(r.updated_at))+'</span>'+(score!=null?'<span>ATS '+esc(score)+'% · Fit '+esc(audit.recruiter_fit_score??'—')+'% · JD coverage '+esc(audit.keyword_coverage??'—')+'%</span>':'')+(audit.missing_jd_keywords?.length?'<span>Missing: '+esc(audit.missing_jd_keywords.join(', '))+'</span>':'')+'""")
+    # Distinguish an application form from a posting when the latter is the
+    # only destination available. A retry cannot silently substitute the base.
+    source = source.replace('rel="noopener">Open Job</a>', 'rel="noopener">\'+(r.application_url?"Open Application":"Open Job Posting")+\'</a>')
+    source = source.replace("""href="'+esc(r.url)+'" """.rstrip(), """href="'+esc(r.application_url||r.job_detail_url||r.url)+'" """.rstrip())
+    source = source.replace('<div class="menu"><button class="btn deleteBtn"', '<div class="menu">\'+(!applied?\'<button class="btn" data-retry="\'+esc(r.key)+\'">Regenerate Resume</button>\':\'\')+(r.job_detail_url?\'<a class="btn" target="_blank" rel="noopener" href="\'+esc(r.job_detail_url)+\'">View Job Posting</a>\':\'\')+\'<button class="btn deleteBtn"')
+    source = source.replace("""<button class="btn primary" data-retry="'+esc(r.key)+'">↻ Retry</button>""", '<button class="btn primary" data-retry="\'+esc(r.key)+\'">↻ Retry</button>\'+(r.company_verified&&r.title_verified&&!r.description_complete?\'<button class="btn" data-paste-jd="\'+esc(r.key)+\'">Paste Full JD</button>\':\'\')+\'')
+    source = source.replace('  let retry=e.target.closest("[data-retry]");', """  let paste=e.target.closest("[data-paste-jd]");
+  if(paste){
+    let description=prompt("Paste the complete job description from this exact job, including responsibilities and qualifications.");
+    if(description&&description.trim()){
+      try{
+        let response=await fetch("/profile-2/api/manual-links/"+encodeURIComponent(paste.dataset.pasteJd)+"/full-jd",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({description})});
+        let payload=await response.json();if(!response.ok)throw new Error(payload.detail||"Could not queue resume");
+        await load();
+      }catch(err){alert(err.message)}
+    }
+    return;
+  }
+  let retry=e.target.closest("[data-retry]");""")
+    source = source.replace("</style>", """<style-placeholder></style>""".replace("<style-placeholder>", """
+.actions>a.btn{white-space:normal;text-align:center;line-height:1.15}
+.menu .btn{display:flex;width:100%;min-width:130px;white-space:nowrap;margin:2px 0}
+.attentionRow .actions{display:flex;flex-wrap:wrap;justify-content:flex-end}
+.attentionRow .actions .btn{width:auto;min-width:74px}
+"""))
     return HTMLResponse(source, headers={"Cache-Control":"no-store"})
 
 @router.get("/api/manual-links")
@@ -65,6 +92,22 @@ def process(key: str, force_refetch: bool=False):
 @router.post("/api/manual-links/{key:path}/retry")
 def retry(key: str, background_tasks: BackgroundTasks):
     return manual.as_profile2(manual.api_retry,key,background_tasks)
+
+@router.post("/api/manual-links/{key:path}/full-jd")
+def full_jd(key: str, body: manual.ManualEdit, background_tasks: BackgroundTasks):
+    def queue():
+        state, row = manual._get(key)
+        if row.get("application_status") == "SUBMITTED_CONFIRMED" or manual._is_processing(row):
+            raise HTTPException(409, "This job is already applied or processing.")
+        if not row.get("company_verified") or not row.get("title_verified"):
+            raise HTTPException(400, "Verify the exact job title and company before supplying its JD.")
+        description = (body.description or "").strip()
+        if not manual._looks_like_complete_jd(description, "manual_link"):
+            raise HTTPException(400, "Please paste the complete posting, including duties and qualifications.")
+        updated = manual.edit_job(key, manual.ManualEdit(description=description))
+        background_tasks.add_task(manual.as_profile2, manual.process_jobs, [key])
+        return {"ok": True, "job": updated, "queued": True}
+    return manual.as_profile2(queue)
 
 @router.patch("/api/manual-links/{key:path}")
 def edit(key: str, body: manual.ManualEdit):
