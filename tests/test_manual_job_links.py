@@ -513,7 +513,7 @@ def test_process_job_cleans_stale_portal_company_before_resume(monkeypatch, isol
     assert seen["force_jd_tailoring"] is True
 
 
-def test_partial_verified_manual_jd_uses_master_resume_without_llm(monkeypatch, isolated):
+def test_partial_verified_manual_jd_is_held_without_generating_resume(monkeypatch, isolated):
     row = manual.add_links(["https://example.com/1"])[0]
     raw = _usable_raw("https://example.com/1")
     raw.update({
@@ -524,23 +524,17 @@ def test_partial_verified_manual_jd_uses_master_resume_without_llm(monkeypatch, 
         "tailoring_mode": "BASE_RESUME_CONSERVATIVE",
     })
     monkeypatch.setattr(manual, "fetch_manual_job", lambda url: raw)
-    seen = {}
-    def fake_resume(payload):
-        seen.update(payload)
-        return {
-            "next_action": "READY_TO_APPLY",
-            "resume_path": None,
-            "pdf_path": None,
-            "ats_audit": {"passed": True},
-            "artifact_validation": {"passed": True},
-        }
-    monkeypatch.setattr(manual, "run_shared_resume_pipeline", fake_resume)
+    def unexpected_resume(_):
+        pytest.fail("A partial JD must not generate or substitute a resume")
+    monkeypatch.setattr(manual, "run_shared_resume_pipeline", unexpected_resume)
     got = manual.process_job(row["key"])
-    assert got["status"] == "READY_TO_APPLY"
-    assert got["resume_source_label"] == "MASTER_RESUME_FALLBACK"
-    assert seen["force_jd_tailoring"] is False
-    assert seen["tailoring_mode"] == "BASE_RESUME_CONSERVATIVE"
-    assert manual.batch_prepare._should_use_master_resume(seen, {"target_count": 6}) is True
+    assert got["status"] == "HOLD_INCOMPLETE_JD"
+    assert not got["description_complete"]
+    assert not got.get("resume_path")
+    assert not got.get("pdf_path")
+    saved = manual._load_state()["jobs"][row["key"]]
+    assert saved["description"] == raw["description"]
+    assert not saved.get("resume_source_label")
 
 
 def test_blocked_page_with_no_usable_jd_is_ignored(monkeypatch, isolated):

@@ -80,6 +80,10 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(expanded[:-1],MATRIX)
         self.assertEqual(expanded[-1]["id"],"R05")
 
+    def test_preferred_only_review_omission_expands_matrix(self):
+        expanded=m.expand_matrix(MATRIX[:-1],[MATRIX[-1]],JD)
+        self.assertEqual(expanded,MATRIX)
+
     def test_keyword_only_resume_never_earns_high_fit(self):
         f=findings()
         f[1]=finding(2,"full","full","Python","Python","Finance")

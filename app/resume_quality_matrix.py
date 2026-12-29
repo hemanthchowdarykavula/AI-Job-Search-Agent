@@ -84,7 +84,7 @@ def grounded(quote, source):
     q = norm(quote)
     return bool(q and len(q) >= 2 and re.search(r"(?<!\w)" + re.escape(q) + r"(?!\w)", norm(source)))
 
-def normalize_requirements(obj, jd):
+def normalize_requirements(obj, jd, *, allow_preferred_only=False):
     if not isinstance(obj, dict) or not isinstance(obj.get("requirements"), list):
         raise ValueError("JD requirement extraction returned no matrix")
     rows = []
@@ -109,7 +109,7 @@ def normalize_requirements(obj, jd):
         rows.append({"id": f"R{len(rows)+1:02}", "label": label, "priority": priority,
                      "type": kind, "jd_quote": quote, "weight": WEIGHTS[priority],
                      "keyword_groups":groups})
-    if not rows or not any(r["priority"] != "preferred" for r in rows):
+    if not rows or (not allow_preferred_only and not any(r["priority"] != "preferred" for r in rows)):
         raise ValueError("No material JD requirements extracted; cannot estimate ATS or fit")
     return rows
 
@@ -133,7 +133,7 @@ def extract_matrix(job, legacy_plan):
 def expand_matrix(matrix, omitted, jd):
     if not omitted:
         return matrix
-    extra = normalize_requirements({"requirements": omitted}, jd)
+    extra = normalize_requirements({"requirements": omitted}, jd, allow_preferred_only=True)
     existing = {norm(r["label"]) for r in matrix}
     combined = [dict(r) for r in matrix]
     for row in extra:
