@@ -622,7 +622,11 @@ def render_llm_resume(job, profile, generated, output_dir="generated/resumes"):
     header = paragraphs[1]
     normal = _rpr(header, False)
     _clear(header)
-    _run(header, resume_branding_headline(job.title), normal)
+    # In full-JD source-only mode the headline is held professional identity;
+    # the tailored summary/skills communicate the target specialty. Never
+    # attach GenAI or other specialties merely because the vacancy names them.
+    headline = master["identity"]["headline"] if getattr(job,"matrix_source_only",False) else resume_branding_headline(job.title)
+    _run(header, headline, normal)
     summary_rows = [p for p in _between(paragraphs, "PROFESSIONAL SUMMARY", "TECHNICAL SKILLS") if _text(p)]
     if not summary_rows:
         raise RuntimeError("Word template must contain a Professional Summary paragraph")

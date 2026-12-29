@@ -359,6 +359,85 @@ class OptimizationTests(unittest.TestCase):
         self.assertEqual(api.call_count,2)
         self.assertNotEqual(api.call_args_list[0].kwargs["cache_key"],api.call_args_list[1].kwargs["cache_key"])
 
+    def test_scan_order_preserves_every_existing_bullet_and_skill(self):
+        payload={"summary":"Unchanged","skills":{"BI":["Tableau","Power BI"],"Languages":["SQL","Python"]},
+                 "experience":[{"company":"Finance","bullets":["Built operational dashboards",
+                    "Designed Python financial transaction pipelines","Maintained data stores"]}]}
+        ranked=m.prioritize_payload(payload,MATRIX)
+        self.assertEqual(list(ranked["skills"])[0],"Languages")
+        self.assertEqual(ranked["skills"]["Languages"][0],"Python")
+        self.assertEqual(ranked["experience"][0]["bullets"][0],"Designed Python financial transaction pipelines")
+        self.assertCountEqual(ranked["experience"][0]["bullets"],payload["experience"][0]["bullets"])
+        self.assertEqual(payload["skills"]["Languages"][0],"SQL")
+
+    def test_restore_only_verified_skill_never_invents_experience(self):
+        original={"summary":"Data engineer","skills":{"BI":["Power BI"]},"experience":[{"company":"Finance","bullets":["Pipelines"]}]}
+        restored=m.restore_verified_skills(original,MATRIX,{"skills":{"Languages":["Python"]}})
+        self.assertIn("Python",restored["skills"]["Languages"])
+        self.assertNotIn("Kubernetes",str(restored))
+        self.assertEqual(restored["experience"],original["experience"])
+
+    def test_surgical_edit_preserves_untouched_bullets_and_history(self):
+        base={"summary":"Old","skills":{"Languages":["Python"]},"experience":[
+            {"company":"Finance","bullets":["Strong evidence","Weak bullet"]},
+            {"company":"Health","bullets":["Healthcare work"]}]}
+        edited=m.apply_targeted_revision(base,{"bullet_replacements":[{"company":"Finance","index":1,"text":"Verified improved bullet"}]})
+        self.assertEqual(edited["experience"][0]["bullets"],["Strong evidence","Verified improved bullet"])
+        self.assertEqual(edited["experience"][1],base["experience"][1])
+        self.assertEqual(edited["skills"],base["skills"])
+        self.assertEqual(base["experience"][0]["bullets"][1],"Weak bullet")
+        for invalid in ({"experience":[]},{"bullet_replacements":[{"company":"Other","index":0,"text":"Fake"}]},
+                       {"bullet_replacements":[{"company":"Finance","index":-1,"text":"Fake"}]}):
+            with self.assertRaises(ValueError):m.apply_targeted_revision(base,invalid)
+
+    def test_resume_parse_requires_real_contact_history_and_order(self):
+        master={"identity":{"name":"Example Person","contact":{"email":"test@example.com","phone":"(123) 555-0123"}},
+                "experience":[{"company":"Finance","title":"Engineer","dates":"Jan 2020 – Present"}],
+                "education":[{"school":"University","degree":"Bachelor of Science"}]}
+        pdf="Example Person test@example.com (123) 555-0123 Professional Summary Technical Skills Professional Experience Finance Jan 2020 - Present Engineer Education University Bachelor of Science"
+        self.assertTrue(m.parse_diagnostics(pdf,master)["passed"])
+        bad=m.parse_diagnostics(pdf.replace("test@example.com","").replace("Jan 2020 - Present",""),master)
+        self.assertFalse(bad["passed"])
+        self.assertIn("email",bad["failed"])
+        self.assertIn("dates:Finance",bad["failed"])
+
+    def test_source_utilization_is_not_whole_jd_fit(self):
+        a=m.grade_matrix(MATRIX,rating(findings()),PDF,MASTER,{}, {},LEGACY)
+        plan=[{"id":"R01","availability":"full"},{"id":"R02","availability":"missing"},
+              {"id":"R03","availability":"partial"},{"id":"R04","availability":"full"}]
+        self.assertEqual(m.source_utilization(a,plan)["source_utilization_score"],100)
+        self.assertLess(a["recruiter_fit_score"],95)
+
+    def test_short_recruiter_summary_contract_is_matrix_only(self):
+        from app.llm_resume_writer import _summary_contract_violations
+        summary=("Senior Data Engineer develops reliable financial data processing applications using Python and SQL. "
+                 "Designs cloud pipelines for trading and market data, with automated validation and deployment workflows "
+                 "that support analytics and reporting. Builds maintainable transformations and dimensional models across "
+                 "financial services, healthcare and retail while collaborating with downstream consumers to deliver "
+                 "governed, consistent datasets for operational reporting and analytical applications across distributed cloud environments and data warehouses.")
+        self.assertEqual(_summary_contract_violations(summary,matrix_mode=True),[])
+        self.assertTrue(_summary_contract_violations(summary))
+
+    def test_second_draft_calls_targeted_patch_and_keeps_other_employers(self):
+        from app import llm_resume_writer as writer
+        import os,json
+        job=SimpleNamespace(title="Engineer",company="Example",description=JD)
+        previous={"summary":"Old summary","skills":{"Languages":["Python"]},"experience":[
+            {"company":"Finance","bullets":["Strong Python evidence","Weak bullet"]},
+            {"company":"Health","bullets":["Healthcare evidence"]}]}
+        response={"bullet_replacements":[{"company":"Finance","index":1,"text":"Improved transaction pipeline"}]}
+        with patch.dict(os.environ,{"OPENAI_API_KEY":"test-only"}), \
+             patch.object(writer,"_call_responses_api",return_value={"output_text":json.dumps(response)}) as api, \
+             patch.object(writer,"_summary_contract_violations",return_value=[]), \
+             patch.object(writer,"_write_cache"), \
+             patch.object(writer,"_normalize_generated_resume",side_effect=lambda x,*a,**k:x):
+            result=writer.generate_with_llm(job,audit_feedback={"best_previous_draft":previous,"preserve_full_evidence":["R01"]},
+                          coverage_plan={"quality_matrix":MATRIX,"matrix_draft_attempt":2})
+        self.assertEqual(api.call_args.kwargs["request_kind"],"matrix_targeted_revision")
+        self.assertIn("Strong Python evidence",result["experience"][0]["bullets"])
+        self.assertIn("Improved transaction pipeline",result["experience"][0]["bullets"])
+        self.assertEqual(result["experience"][1],previous["experience"][1])
+
     def test_manual_writer_keeps_evidence_context_and_fixed_domains(self):
         from app.llm_resume_writer import build_prompt
         job=SimpleNamespace(title="Engineer",company="Example",description="Azure and BigQuery")

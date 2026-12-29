@@ -288,6 +288,14 @@ remain a skill without invented work experience. Prefer a genuine related accomp
 over a falsely exact match. Do not add quantified results absent the master. Preserve fixed
 history, exact bullet counts, natural varied verbs and compact two-page layout. Review
 matrix feedback and improve only source-backed omissions; do not try to fool the scorer.
+RECRUITER SCAN: Override the earlier long summary contract. Write one 75-100 word
+summary in 3-5 short complete sentences, opening with the actual role and strongest relevant
+qualification. Lead with the 2-4 strongest relevant skills and accomplishments, not a broad list
+of every tool. Put the most relevant verified achievements first within every employer and the
+most relevant skill categories and technologies first. Prefer a single concise action-method-
+business purpose sentence per bullet, about 20-35 words when possible; avoid repeated openings,
+generic responsibilities, walls of text and redundant tools. Keep documented accomplishments
+and measurable outcomes when relevant. Preserve chronological role order and the two-page format.
 TARGET FIRST DRAFT: 95% ATS and 95% evidence-backed job fit wherever the verified history
 supports it. Before writing, study every scored requirement and its prewrite_source_opportunities
 entry; plan where each verified full or partial opportunity will appear in the summary, skills,
@@ -403,6 +411,9 @@ def build_prompt(job, profile=None, audit_feedback=None, coverage_plan=None):
     }
     if matrix_mode:
         attempt = int(coverage_plan.get("matrix_draft_attempt") or 1)
+        prompt["structure_contract"].update(summary_min_words=65,summary_target_words="75-100",
+            summary_min_sentences=3,summary_max_sentences=5)
+        prompt["quality_contract"].update(cover_required_and_material_jd_targets_primarily_in_fidelity=False)
         prompt["task"] = "Aim for 95% ATS and 95% job fit on draft one by covering every defensible requirement with natural, specific, source-backed evidence from the prewriting plan. Prioritize credible project work over keyword count."
         prompt["optimization_strategy"] = {
             "attempt":attempt, "ats_target":95, "job_fit_target":95,
@@ -778,7 +789,7 @@ def _reconcile_skills_with_final_experience(skills: dict, experience: list[dict]
     return {name: values for name, values in deduped.items() if values}
 
 
-def _summary_contract_violations(summary) -> list[str]:
+def _summary_contract_violations(summary, *, matrix_mode=False) -> list[str]:
     text = str(summary or "").strip()
     reasons = []
     if not text:
@@ -787,12 +798,13 @@ def _summary_contract_violations(summary) -> list[str]:
         reasons.append("professional summary must be one paragraph")
     words = re.findall(r"\b[\w+/#.-]+\b", text)
     sentences = [x for x in re.split(r"(?<=[.!?])\s+", text) if x.strip()]
-    if len(words) < 95:
-        reasons.append(f"professional summary is too short ({len(words)} words; minimum 95)")
-    if len(words) > 160:
-        reasons.append(f"professional summary is too long ({len(words)} words; maximum 160)")
-    if len(sentences) < 4:
-        reasons.append(f"professional summary needs at least 4 complete sentences; got {len(sentences)}")
+    minimum, maximum, min_sentences = (65,110,3) if matrix_mode else (95,160,4)
+    if len(words) < minimum:
+        reasons.append(f"professional summary is too short ({len(words)} words; minimum {minimum})")
+    if len(words) > maximum:
+        reasons.append(f"professional summary is too long ({len(words)} words; maximum {maximum})")
+    if len(sentences) < min_sentences:
+        reasons.append(f"professional summary needs at least {min_sentences} complete sentences; got {len(sentences)}")
     if text.lstrip().startswith(("-", "•", "*")):
         reasons.append("professional summary must be prose, not a bullet")
     return reasons
@@ -1043,6 +1055,44 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
     prompt = build_prompt(job, profile, audit_feedback, coverage_plan)
     matrix_mode = bool((coverage_plan or {}).get("quality_matrix"))
     instructions = SYSTEM_PROMPT + MATRIX_WRITER_RULES if matrix_mode else None
+    attempt = int((coverage_plan or {}).get("matrix_draft_attempt") or 1)
+    previous = (audit_feedback or {}).get("best_previous_draft")
+    # Attempt two edits an independently evaluated draft rather than rebuilding
+    # unrelated strong bullets. Attempt three retains the alternate full-writer path.
+    targeted = bool(matrix_mode and attempt == 2 and isinstance(previous,dict)
+                    and previous.get("experience") and previous.get("skills")
+                    and (audit_feedback or {}).get("preserve_full_evidence"))
+    if targeted:
+        patch_rule = (
+            "\nTARGETED REVISION OVERRIDES ALL EARLIER OUTPUT SCHEMAS: Return JSON with "
+            "optional summary (complete replacement), optional skills (complete replacement taxonomy), "
+            "and bullet_replacements (list of {company, index, text}; index is zero-based in "
+            "best_previous_draft). Omit unchanged summary and skills. Replace only bullets needed "
+            "to cover the strongest verified missing or partial requirements or fix unsupported claims. "
+            "Never add/delete/reorder bullets, alter fixed history, or rewrite unrelated strong bullets. "
+            "Preserve every full match; use actual project context, not keywords alone. "
+            "Use only verified master evidence. Return only the patch object."
+        )
+        instructions += patch_rule
+        prompt["task"] = "Produce a surgical revision of best_previous_draft. " + patch_rule
+        prompt["targeted_revision_base"] = previous
+
+    def finalized(raw):
+        if not matrix_mode:
+            return _normalize_generated_resume(raw, job)
+        from app import resume_quality_matrix as quality
+        if raw.get("skills") and raw.get("experience"):
+            raw = quality.restore_verified_skills(raw,coverage_plan["quality_matrix"],load_master_resume())
+        normalized = _normalize_generated_resume(raw, job, matrix_mode=True)
+        return quality.prioritize_payload(normalized,coverage_plan["quality_matrix"],
+                                          coverage_plan.get("prewrite_source_opportunities",[]))
+
+    def assemble(raw):
+        if targeted:
+            from app.resume_quality_matrix import apply_targeted_revision
+            return apply_targeted_revision(previous,raw)
+        return raw
+
     cache_input = {"matrix_writer":instructions,"prompt":prompt} if matrix_mode else prompt
     if matrix_mode and (coverage_plan or {}).get("manual_regeneration_id"):
         # A deliberate Regenerate click must generate a fresh draft rather than
@@ -1057,7 +1107,7 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
     cached = None if matrix_mode and int((coverage_plan or {}).get("matrix_draft_attempt") or 1)>1 else _read_cache(cache_key)
     if cached is not None:
         print(f"Resume LLM cache HIT | {cache_key[:12]} | API call skipped", flush=True)
-        return (_normalize_generated_resume(cached, job, matrix_mode=True) if matrix_mode else _normalize_generated_resume(cached, job))
+        return finalized(cached)
 
     print(f"Resume LLM cache MISS | {cache_key[:12]} | calling API", flush=True)
     payload = _call_responses_api(
@@ -1066,7 +1116,7 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
         model,
         prompt,
         cache_key=cache_key,
-        request_kind="matrix_resume_draft" if matrix_mode else "initial",
+        request_kind="matrix_targeted_revision" if targeted else "matrix_resume_draft" if matrix_mode else "initial",
         **({"instructions":instructions} if matrix_mode else {}),
     )
 
@@ -1082,7 +1132,8 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
     if not isinstance(result, dict):
         raise RuntimeError("OpenAI returned a resume payload that is not a JSON object")
 
-    summary_issues = _summary_contract_violations(result.get("summary"))
+    result = assemble(result)
+    summary_issues = _summary_contract_violations(result.get("summary"),matrix_mode=matrix_mode)
     if summary_issues:
         retry_prompt = deepcopy(prompt)
         retry_prompt["revision_mode"] = True
@@ -1092,6 +1143,14 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
             "Fix the Professional Summary specifically: return one substantial 100-140 word prose paragraph "
             "with 4-6 complete sentences and enough senior Data Engineer substance. Do not return summary bullets or fragments."
         )
+        if matrix_mode:
+            retry_prompt["task"] = (
+                "Correct only the Professional Summary: one 75-100 word paragraph, 3-5 complete sentences, "
+                "lead with verified JD-relevant qualifications, concrete project skills and impact. "
+                "Preserve factual evidence and all good matches." +
+                (" Return the complete targeted patch including the corrected summary." if targeted
+                 else " Return the full resume payload with all other valid content preserved.")
+            )
         retry_payload = _call_responses_api(
             endpoint,
             key,
@@ -1108,12 +1167,13 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
             raise RuntimeError(f"OpenAI returned non-JSON resume output on summary retry: {retry_text[:1200]}") from exc
         if not isinstance(result, dict):
             raise RuntimeError("OpenAI returned a summary-retry payload that is not a JSON object")
-        remaining = _summary_contract_violations(result.get("summary"))
+        result = assemble(result)
+        remaining = _summary_contract_violations(result.get("summary"),matrix_mode=matrix_mode)
         if remaining:
             raise RuntimeError("Generated Professional Summary failed quality contract after retry: " + "; ".join(remaining))
 
     # Cache the successful model response before deterministic normalization
     # and rendering. A later layout/PDF failure must never buy the same generation again.
     _write_cache(cache_key, result)
-    return (_normalize_generated_resume(result, job, matrix_mode=True) if matrix_mode else _normalize_generated_resume(result, job))
+    return finalized(result)
 

@@ -1563,6 +1563,9 @@ function matrixMeta(r){
     label="Previous resume retained"+(a.last_regeneration_outcome==="NEW_REVIEW_FAILED"?" · new review failed":" · no improved draft")+(a.matrix_version?"":" · legacy scores");
   }
   let details=a.matrix_version?' · '+esc(a.requirements_evaluated)+' JD criteria · '+esc(a.generation_attempts)+' draft(s)'+(a.selected_attempt?' · selected '+esc(a.selected_attempt):''):'';
+  if(a.resume_parse_score!=null)details+=' · PDF parsing '+esc(a.resume_parse_score)+'%';
+  if(a.source_utilization_score!=null)details+=' · verified evidence used '+esc(a.source_utilization_score)+'%';
+  if(a.writing_quality_score!=null)details+=' · writing quality '+esc(a.writing_quality_score)+'%';
   let gaps=a.matrix_version&&(a.missing_jd_keywords||[]).length?'<span>Gaps: '+esc(a.missing_jd_keywords.slice(0,5).join("; "))+'</span>':'';
   return '<span>ATS '+esc(score)+'% · Fit '+esc(fit??"—")+'% · '+esc(label)+details+'</span>'+gaps;
 }

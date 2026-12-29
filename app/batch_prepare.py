@@ -247,12 +247,17 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
                                            candidate["experience"], candidate["legacy"])
         # Do not expose the old optimistic keyword/scoring results as final.
         result = {**candidate["legacy"], **scored}
-        result["passed"] = not result["unsupported_claims"]
+        result.update(matrix_quality.source_utilization(result,source_plan))
+        parse_ok = result.get("resume_parse_diagnostics",{}).get("passed",True)
+        result["passed"] = not result["unsupported_claims"] and parse_ok
         result["quality_gate_passed"] = result["passed"]
         result["status"] = ("ATS_PASS" if result["both_targets_met"] else
                             "ATS_BELOW_TARGET" if result["passed"] else "HOLD_CONTENT_CORRECTNESS")
         if result["unsupported_claims"]:
             result["blocking_quality_gates"] = [*result.get("blocking_quality_gates", []), "source_evidence"]
+        if not parse_ok:
+            result["blocking_quality_gates"] = [*result.get("blocking_quality_gates", []), "pdf_searchability"]
+            result["status"] = "HOLD_PDF_SEARCHABILITY"
         result["strict_audit_passed"] = bool(result["passed"] and result["both_targets_met"])
         result["quality_heuristics_are_advisory"] = False
         result["decision_note"] = "Independent evidence-scored PDF; below-target evidence gaps remain visible. Only source-backed content and validated two-page PDFs can be promoted."
@@ -305,16 +310,18 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
                     for c in candidates:
                         c["audit"] = None
                     best = None
+                    source_plan = matrix_quality.plan_source_evidence(job,matrix,master)
                     for c in candidates:
                         review(c, matrix)
-                    source_plan = matrix_quality.plan_source_evidence(job,matrix,master)
                 eligible = [c for c in candidates if c.get("audit") and c["audit"]["passed"]]
                 best = max(eligible, key=lambda c:matrix_quality.audit_rank(c["audit"]), default=None)
                 audit = candidate["audit"]
                 last_audit = audit
                 history.append({"attempt":attempt,"status":"REVIEWED" if audit["passed"] else "SOURCE_REJECTED",
                                 "ats":audit["internal_ats_score"],"fit":audit["recruiter_fit_score"],
-                                "requirements":len(matrix)})
+                                "requirements":len(matrix),
+                                "parse_score":audit.get("resume_parse_score"),
+                                "source_utilization":audit.get("source_utilization_score")})
                 print(f"FULL JD MATRIX | ATS={audit['internal_ats_score']} | fit={audit['recruiter_fit_score']} | passed={audit['passed']}",flush=True)
                 if best and best["audit"]["both_targets_met"]:
                     break
