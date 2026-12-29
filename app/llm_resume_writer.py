@@ -1025,7 +1025,7 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
     cached = _read_cache(cache_key)
     if cached is not None:
         print(f"Resume LLM cache HIT | {cache_key[:12]} | API call skipped", flush=True)
-        return _normalize_generated_resume(cached, job, matrix_mode=matrix_mode)
+        return (_normalize_generated_resume(cached, job, matrix_mode=True) if matrix_mode else _normalize_generated_resume(cached, job))
 
     print(f"Resume LLM cache MISS | {cache_key[:12]} | calling API", flush=True)
     payload = _call_responses_api(
@@ -1083,5 +1083,5 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
     # Cache the successful model response before deterministic normalization
     # and rendering. A later layout/PDF failure must never buy the same generation again.
     _write_cache(cache_key, result)
-    return _normalize_generated_resume(result, job, matrix_mode=matrix_mode)
+    return (_normalize_generated_resume(result, job, matrix_mode=True) if matrix_mode else _normalize_generated_resume(result, job))
 

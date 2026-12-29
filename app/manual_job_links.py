@@ -1583,7 +1583,7 @@ function render(){
   jobs.innerHTML=visibleRows.map(r=>{
     let applied=r.application_status==="SUBMITTED_CONFIRMED";
     let meta=[ats(r),r.requisition_id?("Req "+r.requisition_id):"Manual link"].filter(Boolean);
-    return '<div class="row"><div class="jobInfo"><div class="title">'+esc(r.title||"Job opening")+'</div><div class="meta"><span class="company">'+esc(r.company||"Company")+'</span><span class="metaDot">•</span><span>'+esc(meta[0]||"Direct employer page")+'</span>'+(meta[1]?'<span class="metaDot">•</span><span>'+esc(meta[1])+'</span>':'')+'</div><div class="meta" style="margin-top:5px"><span>Updated '+esc(nice(r.updated_at))+'</span>'+matrixMeta(r)+'</div></div><div class="statusCell"><span class="badge '+(applied?'applied':'ready')+'">'+(applied?'Applied':'Ready to apply')+'</span></div><div class="created">'+(applied?nice(r.submitted_at||r.updated_at):"—")+'</div><div class="actions">'+(r.url?'<a class="btn primary" href="'+esc(r.url)+'" target="_blank" rel="noopener">Open Job</a>':'<span></span>')+(r.resume_url?'<a class="btn" href="'+esc(r.resume_url)+'" target="_blank" rel="noopener">View Resume</a>':'<span></span>')+(!applied?'<button class="btn" data-applied="'+esc(r.key)+'">✓ Mark Applied</button>':'<span class="badge applied">✓ Applied</span>')+(!applied&&!location.pathname.startsWith("/profile-2/")?'<button class="btn" data-retry="'+esc(r.key)+'">Optimize Resume</button>':'')+'<div class="menuWrap"><button class="btn" data-menu="1">•••</button><div class="menu"><button class="btn deleteBtn" data-delete="'+esc(r.key)+'">Delete</button></div></div></div></div>';
+    return '<div class="row"><div class="jobInfo"><div class="title">'+esc(r.title||"Job opening")+'</div><div class="meta"><span class="company">'+esc(r.company||"Company")+'</span><span class="metaDot">•</span><span>'+esc(meta[0]||"Direct employer page")+'</span>'+(meta[1]?'<span class="metaDot">•</span><span>'+esc(meta[1])+'</span>':'')+'</div><div class="meta" style="margin-top:5px"><span>Updated '+esc(nice(r.updated_at))+'</span>'+matrixMeta(r)+'</div></div><div class="statusCell"><span class="badge '+(applied?'applied':'ready')+'">'+(applied?'Applied':'Ready to apply')+'</span></div><div class="created">'+(applied?nice(r.submitted_at||r.updated_at):"—")+'</div><div class="actions">'+(r.url?'<a class="btn primary" href="'+esc(r.url)+'" target="_blank" rel="noopener">Open Job</a>':'<span></span>')+(r.resume_url?'<a class="btn" href="'+esc(r.resume_url)+'" target="_blank" rel="noopener">View Resume</a>':'<span></span>')+(!applied?'<button class="btn" data-applied="'+esc(r.key)+'">✓ Mark Applied</button>':'<span class="badge applied">✓ Applied</span>')+'<div class="menuWrap"><button class="btn" data-menu="1">•••</button><div class="menu"><button class="btn deleteBtn" data-delete="'+esc(r.key)+'">Delete</button></div></div></div></div>';
   }).join("")||'<div class="empty"><b>No completed resumes yet</b>Ready jobs will appear here automatically after extraction, tailoring, and validation finish.</div>';
 }
 function renderAttention(){
@@ -1654,5 +1654,11 @@ load();setInterval(load,3000);
 
 @router.get("/manual-links", response_class=HTMLResponse)
 def manual_page():
-    return HTMLResponse(MANUAL_PAGE)
+    source = MANUAL_PAGE.replace(
+        '<div class="menu"><button class="btn deleteBtn"',
+        """<div class="menu">'+(!applied?'<button class="btn" data-retry="'+esc(r.key)+'">Optimize Resume</button>':'')+'<button class="btn deleteBtn"
+""".rstrip(),
+    ).replace(".menu.open{display:block}", ".menu.open{display:grid;gap:4px;min-width:140px}.menu .btn{width:100%}")
+    source = source.replace("</style>", ".attentionRow .actions{display:flex;flex-wrap:wrap;justify-content:flex-end}.attentionRow .actions .btn{width:auto;min-width:74px}</style>")
+    return HTMLResponse(source)
 

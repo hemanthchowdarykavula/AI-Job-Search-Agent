@@ -3,6 +3,7 @@ uvicorn[standard]==0.35.0
 pydantic>=2.12,<3
 python-dotenv==1.1.1
 pytest==8.4.2
+httpx>=0.27,<1  # Starlette TestClient regression tests
 python-docx==1.2.0
 reportlab==4.4.4
 mcp>=2,<3
@@ -11,3 +12,4 @@ pypdf>=5,<7
 
 # IANA timezone database for reliable Eastern-time scheduling/date fields on Windows and cloud
 tzdata>=2025.2
+
