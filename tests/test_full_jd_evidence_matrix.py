@@ -119,6 +119,38 @@ class MatrixTests(unittest.TestCase):
             self.assertEqual(a["evaluation_status"],"VERIFIED_PDF_EVIDENCE")
             self.assertLess(a["internal_ats_score"],95)
 
+    def test_invalid_review_repaired_against_identical_document(self):
+        from app import llm_resume_writer as writer
+        job=SimpleNamespace(title="Engineer",description=JD)
+        prompts=[]
+        def fake_call(job, *, profile_contract):
+            prompt=profile_contract["prompt"]
+            prompts.append(prompt)
+            result=rating(findings()[:-1] if len(prompts)==1 else findings())
+            return profile_contract["validate"](result)
+        with patch.object(writer,"generate_with_llm",side_effect=fake_call):
+            result=m._review_call(job,"independent_pdf_evidence_review",m.REVIEW_INSTRUCTIONS,
+                    {"requirement_matrix":MATRIX,"rendered_pdf_text":PDF},
+                    lambda value:m.grade_matrix(MATRIX,value,PDF,MASTER,{}, {},LEGACY))
+        self.assertEqual(len(prompts),2)
+        self.assertEqual(prompts[0]["rendered_pdf_text"],prompts[1]["rendered_pdf_text"])
+        self.assertEqual(prompts[0]["requirement_matrix"],prompts[1]["requirement_matrix"])
+        self.assertIn("R04",prompts[1]["validation_feedback"])
+        self.assertEqual(result["requirements_evaluated"],4)
+        self.assertLess(result["recruiter_fit_score"],95)
+
+    def test_invalid_review_never_bypasses_validation(self):
+        from app import llm_resume_writer as writer
+        job=SimpleNamespace(title="Engineer",description=JD)
+        def invalid(job, *, profile_contract):
+            return profile_contract["validate"](rating(findings(),claims=[
+                {"pdf_quote":"Not in PDF","reason":"Ungrounded claim"}]))
+        with patch.object(writer,"generate_with_llm",side_effect=invalid) as call:
+            with self.assertRaisesRegex(ValueError,"Unverifiable unsupported-claim"):
+                m._review_call(job,"independent_pdf_evidence_review",m.REVIEW_INSTRUCTIONS,{},
+                    lambda value:m.grade_matrix(MATRIX,value,PDF,MASTER,{}, {},LEGACY))
+        self.assertEqual(call.call_count,m.MAX_REVIEW_ATTEMPTS)
+
     def test_valid_full_evidence_can_reach_target(self):
         good_pdf="Python. Administered Kubernetes. Designed and monitored financial transaction pipelines. Power BI."
         f=[finding(1,"full","full","Python","Python"),

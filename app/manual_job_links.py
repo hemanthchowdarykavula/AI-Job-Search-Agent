@@ -786,6 +786,12 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
             if field in new_audit:
                 old[field]=new_audit[field]
         old["optimization_result"]="PREVIOUS_BEST_RETAINED"
+        if not _profile2.get():
+            old["last_regeneration_error"] = (new_audit.get("review_error") or
+                                               new_audit.get("error") or result.get("error"))
+            old["last_regeneration_outcome"] = ("NEW_REVIEW_FAILED" if result.get("next_action")!="READY_TO_APPLY"
+                                                 else "NO_IMPROVEMENT")
+            old["last_regeneration_attempted_at"] = _now()
         old["both_targets_met"]=bool((old.get("internal_ats_score") or 0)>=95 and (old.get("recruiter_fit_score") or 0)>=95)
         old["target_status"]="TARGET_MET" if old["both_targets_met"] else "BELOW_TARGET"
         old["optimization_note"]="Earlier validated resume retained because the new attempt did not improve both-score ranking."
@@ -1553,6 +1559,9 @@ function matrixMeta(r){
   let a=r.ats_audit||{}, score=a.internal_ats_score, fit=a.recruiter_fit_score;
   if(score==null)return "";
   let label=a.matrix_version?(a.both_targets_met?"95% targets met":"Below 95% target"):"Legacy score · regenerate to re-evaluate";
+  if(a.optimization_result==="PREVIOUS_BEST_RETAINED"){
+    label="Previous resume retained"+(a.last_regeneration_outcome==="NEW_REVIEW_FAILED"?" · new review failed":" · no improved draft")+(a.matrix_version?"":" · legacy scores");
+  }
   let details=a.matrix_version?' · '+esc(a.requirements_evaluated)+' JD criteria · '+esc(a.generation_attempts)+' draft(s)':'';
   let gaps=a.matrix_version&&(a.missing_jd_keywords||[]).length?'<span>Gaps: '+esc(a.missing_jd_keywords.slice(0,5).join("; "))+'</span>':'';
   return '<span>ATS '+esc(score)+'% · Fit '+esc(fit??"—")+'% · '+esc(label)+details+'</span>'+gaps;

@@ -311,12 +311,13 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
                 last_error = "Independent review found additional material JD requirements."
             except Exception as exc:
                 last_error = str(exc)
-                history.append({"attempt":attempt,"status":"GENERATION_OR_REVIEW_ERROR","error_type":type(exc).__name__})
-                print(f"FULL JD MATRIX | draft {attempt} failed: {type(exc).__name__}",flush=True)
+                history.append({"attempt":attempt,"status":"GENERATION_OR_REVIEW_ERROR","error_type":type(exc).__name__,
+                                "review_error":last_error[:300] if isinstance(exc,ValueError) else type(exc).__name__})
+                print(f"FULL JD MATRIX | draft {attempt} failed: {type(exc).__name__}: {last_error[:300] if isinstance(exc,ValueError) else type(exc).__name__}",flush=True)
                 if path and not any(c["path"]==path for c in candidates):
                     _discard_resume_artifact(path)
                 feedback = matrix_quality.revision_feedback(best["audit"] if best else {},
-                           best["payload"] if best else None,error="Review the source, fit and two-page layout before regenerating.")
+                           best["payload"] if best else None,error=last_error[:300] if isinstance(exc,ValueError) else "Review the source, fit and two-page layout before regenerating.")
         if not best:
             audit = {"passed":False, "status":"HOLD_RESUME_QUALITY_REVIEW",
                      "evaluation_status":"NO_VERIFIED_PDF", "matrix_version":matrix_quality.VERSION,
