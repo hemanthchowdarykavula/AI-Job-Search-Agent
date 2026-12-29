@@ -109,6 +109,40 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(matrix[-2]["priority"],"preferred")
         self.assertEqual(m.expand_matrix(matrix,raw[4:6],jd),matrix)
 
+    def test_higher_experience_satisfies_degree_or_years_without_exact_keyword(self):
+        jd="Bachelor's degree, OR 3+ years of relevant work experience."
+        matrix=m.normalize_requirements({"requirements":[{
+            "label":"Degree or three years","priority":"required","type":"qualification",
+            "jd_quote":jd,"keyword_groups":[["Bachelor's degree","3+ years of relevant work experience"]]}]},jd)
+        self.assertEqual(matrix[0]["keyword_groups"],[])
+        # Also handle older matrices defensively, independent of fresh extraction.
+        matrix[0]["keyword_groups"]=[["Bachelor's degree","3+ years of relevant work experience"]]
+        pdf="Senior Data Engineer with more than five years of relevant work experience"
+        master="Senior Data Engineer with 5+ years of experience"
+        review=rating([finding(1,"full","full",pdf,master)])
+        audit=m.grade_matrix(matrix,review,pdf,master,{}, {},LEGACY)
+        self.assertEqual(audit["internal_ats_score"],100)
+        self.assertEqual(audit["recruiter_fit_score"],100)
+        self.assertFalse(audit["mandatory_fit_gaps"])
+        from app import llm_resume_writer as writer
+        job=SimpleNamespace(title="Engineer",description=jd)
+        base={"summary":[master],"experience":[]}
+        row={"id":"R01","availability":"full","source_quote":master,"employer":"","wording_strategy":"State verified years"}
+        with patch.object(writer,"generate_with_llm",side_effect=lambda j,profile_contract:profile_contract["validate"]({"opportunities":[row]})):
+            plan=m.plan_source_evidence(job,matrix,base)
+        self.assertEqual(plan[0]["availability"],"full")
+        self.assertFalse(m.semantic_qualification_group("qualification",["Certified Scrum Master"]))
+        # Literal checks still protect explicitly named certifications.
+        self.assertFalse(m.semantic_qualification_group("qualification",["AWS Certified Solutions Architect"]))
+
+    def test_example_fragment_does_not_double_count_parent_competency(self):
+        jd="Digital fluency with emerging technologies such as Generative AI tools (e.g. ChatGPT)."
+        parent={"label":"Digital fluency","priority":"required","type":"skill","jd_quote":"Digital fluency with emerging technologies","keyword_groups":[]}
+        example={"label":"Generative AI example","priority":"preferred","type":"skill","jd_quote":"such as Generative AI tools (e.g. ChatGPT)","keyword_groups":[["ChatGPT"]]}
+        matrix=m.normalize_requirements({"requirements":[parent,example]},jd)
+        self.assertEqual(len(matrix),1)
+        self.assertEqual(m.expand_matrix(matrix,[example],jd),matrix)
+
     def test_prewrite_opportunity_requires_verified_evidence(self):
         from app import llm_resume_writer as writer
         job=SimpleNamespace(title="Engineer",description=JD)

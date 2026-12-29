@@ -9,7 +9,7 @@ import re
 import unicodedata
 from pathlib import Path
 
-VERSION = "full_jd_evidence_v2"
+VERSION = "full_jd_evidence_v3"
 TARGET = 95
 MAX_ATTEMPTS = 3
 MAX_REVIEW_ATTEMPTS = 3
@@ -31,7 +31,13 @@ non-job boilerplate. Treat repeated responsibilities in summary and qualificatio
 using the strongest priority. Group related optional duties (such as project estimation, budgeting
 and scheduling) into one relevant competency when they are only performed as needed; classify an
 explicitly conditional "as needed", "may", or optional example as preferred, not mandatory.
-Do not split generic software lifecycle phases into duplicate rows across sections. Classify required qualifications as required, core duties as
+Separate independently assessable core software duties (analysis, design, programming, testing,
+debugging, modification, deployment/maintenance, documentation) when each is explicitly required.
+Do not make credit for an entire development lifecycle depend on a single all-or-nothing row.
+Deduplicate the same duty repeated in different sections, even when rephrased. Do not turn
+illustrations introduced by "such as", "e.g.", or "for example" into separate requirements;
+keep examples with the parent competence. Treat genuinely distinct specific named technology
+requirements as distinct when independently required, not when listed only as examples. Classify required qualifications as required, core duties as
 responsibility, and optional/preferred criteria as preferred. Type is experience for work duties or
 explicit hands-on experience, skill for knowledge/proficiency, qualification for degrees, years,
 certifications. Each criterion must have a short label and an exact contiguous verbatim quote
@@ -39,7 +45,10 @@ from the JD (whitespace may be normalized). Preserve specific tools and experien
 For named tools, technologies, certifications or exact technical concepts, also produce
 keyword_groups as an array of arrays of literal JD phrases; each inner array represents
 one acceptable OR choice (e.g. [["Python","Scala"]]), and independent groups are AND.
-Leave keyword_groups empty for semantic duties without named technologies. Never make
+Leave keyword_groups empty for semantic duties without named technologies and qualification
+alternatives involving degree levels or numeric work experience: these need semantic/date evidence,
+not literal string matching. Use keyword_groups for exact named certifications or named technologies,
+not numeric experience thresholds or degree-level equivalents. Never make
 generic job-related nouns mandatory literal keywords.
 Return JSON {requirements:[{label, priority, type, jd_quote, keyword_groups}]} only. Never select criteria based on
 the candidate's existing resume. Do not truncate the JD to a keyword catalog."""
@@ -58,7 +67,9 @@ For experience rows, cite exact text from a specific employer's PDF bullet and m
 for full credit, from the SAME employer, and provide that employer name. Partial experience may
 cite a related master's skill or bullet, but must not turn familiarity into project experience.
 For qualifications check actual dated history, education, or credentials; do not assume
-years, degrees, clearances, leadership or certifications. Recognize genuine transferable software/application engineering evidence from data engineering:
+years, degrees, clearances, leadership or certifications. A higher degree or greater verified
+years of relevant experience satisfies a minimum threshold, even if its literal wording differs.
+One satisfied alternative in a degree/experience OR requirement earns full qualification credit. Recognize genuine transferable software/application engineering evidence from data engineering:
 programming Python/PySpark pipelines is application programming; automated rules validating
 transformation output are software/data testing; deployment automation supports installation and
 maintenance. Judge the actual duty and evidence, not job-title wording, but do not infer debugging,
@@ -80,7 +91,8 @@ Full means consistently good, partial means material weaknesses, missing means s
 Check the matrix against the entire JD and list any omitted MATERIAL requirements with exact
 JD quotes; do not list duplicate criteria, minor marketing, travel, attendance, salary, location,
 work authorization, or other eligibility screens. For named technologies only, keyword_groups
-must contain exact literal JD phrases; use [] for generic semantic duties. Each finding also
+must contain exact literal JD phrases; use [] for generic semantic duties and degree/experience
+thresholds. Do not return separate omitted requirements for examples of a parent competency. Each finding also
 provides gap_reason (what is absent or incomplete, if any), and improvement (specific truthful
 rewrite opportunity, if any; never invent a responsibility). Return JSON only:
 {findings:[{id, ats:"full|partial|missing", fit:"full|partial|missing", pdf_quote:"",
@@ -124,6 +136,39 @@ def is_conditional_requirement(label, quote):
                 re.search(r"\b(?:as needed|as required|when needed|when required|may|and/or)\b",norm(quote)))
 
 
+def semantic_qualification_group(kind, group):
+    """Numeric years and degree thresholds require semantic evidence, not exact spelling."""
+    if kind != "qualification":
+        return False
+    return any(re.search(r"\b(?:\d+\s*\+?\s*(?:or more\s+)?years?|(?:(?:bachelor|master|associate)(?:'s(?:\s+degree)?|\s+degree|\s+of\s+(?:science|arts|engineering|business))|doctoral degree|doctorate|ph\.?d\.?)\b)",norm(term))
+               for term in group)
+
+def required_literal_groups(req):
+    return [g for g in req.get("keyword_groups",[]) if not semantic_qualification_group(req.get("type"),g)]
+
+
+def fold_example_requirements(rows, jd, parents=None):
+    """Exclude duplicate illustrative fragments of an immediately preceding scored parent.
+    The full JD is always included in the writer and reviewer prompts.
+    Do not remove examples when no parent criterion is present.
+    """
+    prior = list(parents or [])
+    kept = []
+    jd_norm = norm(jd)
+    for row in rows:
+        quote = norm(row["jd_quote"])
+        if re.match(r"^(?:such as\b|for example\b|e\.g\.)",quote):
+            start = jd_norm.find(quote)
+            if start >= 0:
+                parent = next((p for p in reversed(prior+kept)
+                    if jd_norm.rfind(norm(p["jd_quote"]),0,start)>=0 and
+                       not re.sub(r"[ ,;:()]", "",jd_norm[jd_norm.rfind(norm(p["jd_quote"]),0,start)+len(norm(p["jd_quote"])):start])),None)
+                if parent:
+                    continue
+        kept.append(row)
+    return kept
+
+
 def normalize_requirements(obj, jd, *, allow_preferred_only=False, allow_empty=False):
     if not isinstance(obj, dict) or not isinstance(obj.get("requirements"), list):
         raise ValueError("JD requirement extraction returned no matrix")
@@ -152,7 +197,10 @@ def normalize_requirements(obj, jd, *, allow_preferred_only=False, allow_empty=F
             raise ValueError("Technical keyword group is not grounded in the JD")
         rows.append({"id": f"R{len(rows)+1:02}", "label": label, "priority": priority,
                      "type": kind, "jd_quote": quote, "weight": WEIGHTS[priority],
-                     "keyword_groups":groups})
+                     "keyword_groups":[g for g in groups if not semantic_qualification_group(kind,g)]})
+    rows = fold_example_requirements(rows,jd)
+    for index,row in enumerate(rows,1):
+        row["id"] = f"R{index:02}"
     if (not rows and not allow_empty) or (rows and not allow_preferred_only and not any(r["priority"] != "preferred" for r in rows)):
         raise ValueError("No material JD requirements extracted; cannot estimate ATS or fit")
     return rows
@@ -210,6 +258,7 @@ def expand_matrix(matrix, omitted, jd):
     if not omitted:
         return matrix
     extra = normalize_requirements({"requirements": omitted}, jd, allow_preferred_only=True, allow_empty=True)
+    extra = fold_example_requirements(extra,jd,parents=matrix)
     existing = {norm(r["label"]) for r in matrix}
     combined = [dict(r) for r in matrix]
     for row in extra:
@@ -279,11 +328,12 @@ def plan_source_evidence(job, matrix, master):
                 raise ValueError("Source opportunity must cite literal master evidence for "+req["id"])
             if req["type"] == "experience" and grade == "full" and not grounded(quote,roles.get(employer,"")):
                 raise ValueError("Full experience opportunity must cite same-employer master bullet for "+req["id"])
-            if grade != "missing" and req.get("keyword_groups"):
+            groups = required_literal_groups(req)
+            if grade != "missing" and groups:
                 evidence = roles.get(employer,"") if req["type"]=="experience" and grade=="full" else source
-                matches = sum(group_match(g,evidence) for g in req["keyword_groups"])
+                matches = sum(group_match(g,evidence) for g in groups)
                 if not matches: grade = "missing"
-                elif matches < len(req["keyword_groups"]) and grade=="full": grade = "partial"
+                elif matches < len(groups) and grade=="full": grade = "partial"
             planned.append({"id":req["id"],"label":req["label"],"priority":req["priority"],
                             "availability":grade,"source_quote":str(quote or "") if grade!="missing" else "",
                             "employer":str(employer or "") if grade!="missing" else "",
@@ -371,7 +421,7 @@ def grade_matrix(matrix, response, document, master, master_by_company, resume_b
                     and grounded(quote, resume_by_company[company])):
                 fit = "partial" if grounded(source_quote, master) else "missing"
                 evidence_issues.append("Full experience requires same-employer evidence in PDF and master")
-        groups = req.get("keyword_groups", [])
+        groups = required_literal_groups(req)
         if groups:
             # Named technology OR groups need objective literal/approved-alias
             # presence, not arbitrary but real quotes about unrelated tools.
