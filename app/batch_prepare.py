@@ -460,6 +460,8 @@ def prepare(
             )
 
             if matrix_mode:
+                if raw.get("manual_regeneration_id"):
+                    coverage_plan = {**coverage_plan, "manual_regeneration_id": raw["manual_regeneration_id"]}
                 resume,pdf_path,audit,artifact_validation,audit_history = _prepare_matrix_resume(job,profile,coverage_plan)
                 attempts = audit.get("generation_attempts",0)
             elif use_master_resume:

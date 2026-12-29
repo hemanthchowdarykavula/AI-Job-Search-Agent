@@ -178,6 +178,24 @@ class OptimizationTests(unittest.TestCase):
             self.assertIsNone(result[0]["pdf_path"])
             self.assertIn("Full JD required",result[0]["ats_audit"]["error"])
 
+    def test_manual_regeneration_uses_a_fresh_writer_cache_key_per_click(self):
+        from app import llm_resume_writer as writer
+        import os
+        job=SimpleNamespace(title="Engineer",company="Example",description="Python")
+        with patch.dict(os.environ, {"OPENAI_API_KEY":"test-only"}), \
+             patch.object(writer,"build_prompt",return_value={"same":"prompt"}), \
+             patch.object(writer,"_read_cache",return_value={"summary":"cached"}) as cache, \
+             patch.object(writer,"_normalize_generated_resume",return_value={}):
+            for regen_id in ("first-click","second-click","second-click",None):
+                plan={"quality_matrix":MATRIX}
+                if regen_id:
+                    plan["manual_regeneration_id"]=regen_id
+                writer.generate_with_llm(job,coverage_plan=plan)
+        keys=[call.args[0] for call in cache.call_args_list]
+        self.assertNotEqual(keys[0],keys[1])
+        self.assertEqual(keys[1],keys[2])
+        self.assertNotEqual(keys[1],keys[3])
+
     def test_manual_writer_keeps_evidence_context_and_fixed_domains(self):
         from app.llm_resume_writer import build_prompt
         job=SimpleNamespace(title="Engineer",company="Example",description="Azure and BigQuery")

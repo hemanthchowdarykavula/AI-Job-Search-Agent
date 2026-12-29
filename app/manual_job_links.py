@@ -963,6 +963,8 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
         if _profile2.get():
             result = preserve_best(run_shared_resume_pipeline(raw,artifact_dir=_artifact_dir(),work_dir=_work_dir()))
         else:
+            if row.get("manual_regeneration_id"):
+                raw["manual_regeneration_id"] = row["manual_regeneration_id"]
             result = preserve_best(run_shared_resume_pipeline(raw))
         row.update({
             "status": result.get("next_action") or "HOLD_RESUME_ERROR",
@@ -1001,6 +1003,7 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
         row.pop("profile2_score_optimization",None)
     else:
         row.pop("manual_matrix_optimization",None)
+        row.pop("manual_regeneration_id",None)
     state = _load_state()
     if key in state["jobs"]:
         prior = state["jobs"][key]
@@ -1248,9 +1251,13 @@ def api_retry(key: str, background_tasks: BackgroundTasks):
         return {"ok": True, "job": _public(row), "queued": False}
     if _is_processing(row):
         return {"ok": True, "job": _public(row), "queued": False}
-    if (not _profile2.get() and row.get("status")=="READY_TO_APPLY" and row.get("description_complete")
-            and row.get("description") and row.get("pdf_path")):
-        row.update(status="PENDING", next_action=None, error=None, manual_matrix_optimization=True, updated_at=_now())
+    if (not _profile2.get() and row.get("status")=="READY_TO_APPLY" and row.get("pdf_path")):
+        # Regenerate using a full, previously verified JD; otherwise refetch the
+        # exact posting. Retain the old artifact until a valid replacement exists.
+        row.update(status="PENDING", next_action=None, error=None, manual_matrix_optimization=True,
+                   manual_regeneration_id=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"), updated_at=_now())
+        if not row.get("description_complete") or not row.get("description"):
+            row["description_usable"] = False
         state["jobs"][key]=row
         _save_state(state)
         background_tasks.add_task(process_jobs,[key])
@@ -1545,7 +1552,7 @@ function matrixMeta(r){
   if(location.pathname.startsWith("/profile-2/"))return "";
   let a=r.ats_audit||{}, score=a.internal_ats_score, fit=a.recruiter_fit_score;
   if(score==null)return "";
-  let label=a.matrix_version?(a.both_targets_met?"95% targets met":"Below 95% target"):"Legacy score · optimize to re-evaluate";
+  let label=a.matrix_version?(a.both_targets_met?"95% targets met":"Below 95% target"):"Legacy score · regenerate to re-evaluate";
   let details=a.matrix_version?' · '+esc(a.requirements_evaluated)+' JD criteria · '+esc(a.generation_attempts)+' draft(s)':'';
   let gaps=a.matrix_version&&(a.missing_jd_keywords||[]).length?'<span>Gaps: '+esc(a.missing_jd_keywords.slice(0,5).join("; "))+'</span>':'';
   return '<span>ATS '+esc(score)+'% · Fit '+esc(fit??"—")+'% · '+esc(label)+details+'</span>'+gaps;
@@ -1621,13 +1628,13 @@ document.addEventListener("click",async e=>{
   }
   let retry=e.target.closest("[data-retry]");
   if(retry){
-    retry.disabled=true;retry.textContent="Retrying…";
+    let originalLabel=retry.textContent;retry.disabled=true;retry.textContent=retry.hasAttribute("data-regenerate")?"Regenerating…":"Retrying…";
     try{
       let response=await fetch("/api/manual-links/"+encodeURIComponent(retry.dataset.retry)+"/retry",{method:"POST"});
       let payload=await response.json();
       if(!response.ok)throw new Error(payload.detail||"Retry failed");
       await load();
-    }catch(err){alert(err.message);retry.disabled=false;retry.textContent="↻ Retry"}
+    }catch(err){alert(err.message);retry.disabled=false;retry.textContent=originalLabel}
     return;
   }
   let d=e.target.closest("[data-delete]");
@@ -1654,11 +1661,29 @@ load();setInterval(load,3000);
 
 @router.get("/manual-links", response_class=HTMLResponse)
 def manual_page():
+    # Keep the shared Profile 2 template unchanged. This page gets a visible
+    # regeneration action directly beside View Resume, not in the overflow menu.
     source = MANUAL_PAGE.replace(
-        '<div class="menu"><button class="btn deleteBtn"',
-        """<div class="menu">'+(!applied?'<button class="btn" data-retry="'+esc(r.key)+'">Optimize Resume</button>':'')+'<button class="btn deleteBtn"
-""".rstrip(),
-    ).replace(".menu.open{display:block}", ".menu.open{display:grid;gap:4px;min-width:140px}.menu .btn{width:100%}")
-    source = source.replace("</style>", ".attentionRow .actions{display:flex;flex-wrap:wrap;justify-content:flex-end}.attentionRow .actions .btn{width:auto;min-width:74px}</style>")
+        """<div class="actions">'+(r.url?'<a class="btn primary" """.rstrip(),
+        """<div class="actions'+(!applied?' regenActions':'')+'">'+(r.url?'<a class="btn primary" """.rstrip(),
+        1,
+    ).replace(
+        """+(!applied?'<button class="btn" data-applied=""",
+        """+(!applied?'<button class="btn regenerateBtn" data-regenerate="1" data-retry="'+esc(r.key)+'">Regenerate</button>':'')+(!applied?'<button class="btn" data-applied=""",
+        1,
+    )
+    source = source.replace("</style>", """
+.regenActions{grid-template-columns:repeat(3,minmax(0,1fr))}
+.regenActions [data-applied]{grid-column:1/3}
+.regenActions .menuWrap{justify-self:end}
+.regenActions .regenerateBtn{color:#7fc4ff;border-color:#3b77ac;font-weight:800}
+.attentionRow .actions{display:flex;flex-wrap:wrap;justify-content:flex-end}
+.attentionRow .actions .btn{width:auto;min-width:74px}
+@media(max-width:650px){
+  .regenActions{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .regenActions [data-applied]{grid-column:auto}
+  .regenActions .menuWrap{grid-column:1/-1}
+}
+</style>""")
     return HTMLResponse(source)
 

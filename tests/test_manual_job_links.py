@@ -696,8 +696,53 @@ def test_manual_page_has_required_controls():
     assert "Mark Applied" in manual.MANUAL_PAGE
     assert "View Resume" in manual.MANUAL_PAGE
     assert "Delete" in manual.MANUAL_PAGE
-    assert "Regenerate" not in manual.MANUAL_PAGE
+    # The live Profile 1 page exposes regeneration directly, not in the menu.
+    served = manual.manual_page().body.decode()
+    assert 'data-regenerate="1" data-retry="' in served
+    assert "Regenerate</button>" in served
+    assert "(!applied?' regenActions':'')" in served
+    assert "Optimize Resume" not in served
     assert "Process / Retry" not in manual.MANUAL_PAGE
+
+
+def test_regenerate_ready_job_queues_fresh_attempt_and_keeps_artifacts(isolated):
+    row = manual.add_links(["https://example.com/1"])[0]
+    state = manual._load_state()
+    pdf = isolated / "previous.pdf"
+    pdf.parent.mkdir(parents=True, exist_ok=True)
+    pdf.write_bytes(b"previous resume")
+    state["jobs"][row["key"]].update(_usable_raw("https://example.com/1"))
+    state["jobs"][row["key"]].update(status="READY_TO_APPLY", pdf_path=str(pdf))
+    manual._save_state(state)
+
+    tasks = manual.BackgroundTasks()
+    response = manual.api_retry(row["key"], tasks)
+    assert response["queued"] is True
+    queued = manual._load_state()["jobs"][row["key"]]
+    assert queued["status"] == "PENDING"
+    assert queued["manual_matrix_optimization"] is True
+    assert queued["manual_regeneration_id"]
+    assert queued["description_complete"] is True
+    assert queued["description"] == _usable_raw()["description"]
+    assert queued["pdf_path"] == str(pdf) and pdf.exists()
+    assert len(tasks.tasks) == 1
+    assert manual.api_retry(row["key"], manual.BackgroundTasks())["queued"] is False
+
+
+def test_regenerate_legacy_partial_jd_requires_refetch_without_deleting_resume(isolated):
+    row = manual.add_links(["https://example.com/2"])[0]
+    state = manual._load_state()
+    pdf = isolated / "previous.pdf"
+    pdf.parent.mkdir(parents=True, exist_ok=True)
+    pdf.write_bytes(b"previous resume")
+    state["jobs"][row["key"]].update(_usable_raw("https://example.com/2"))
+    state["jobs"][row["key"]].update(status="READY_TO_APPLY", pdf_path=str(pdf), description_complete=False)
+    manual._save_state(state)
+    assert manual.api_retry(row["key"], manual.BackgroundTasks())["queued"] is True
+    queued = manual._load_state()["jobs"][row["key"]]
+    assert queued["description_usable"] is False
+    assert queued["pdf_path"] == str(pdf) and pdf.exists()
+    assert queued["manual_regeneration_id"]
 
 
 def test_manual_module_does_not_import_discovery_or_filters():

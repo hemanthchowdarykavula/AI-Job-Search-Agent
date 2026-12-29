@@ -1021,7 +1021,12 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
     prompt = build_prompt(job, profile, audit_feedback, coverage_plan)
     matrix_mode = bool((coverage_plan or {}).get("quality_matrix"))
     instructions = SYSTEM_PROMPT + MATRIX_WRITER_RULES if matrix_mode else None
-    cache_key = _cache_key(model, {"matrix_writer":instructions,"prompt":prompt} if matrix_mode else prompt)
+    cache_input = {"matrix_writer":instructions,"prompt":prompt} if matrix_mode else prompt
+    if matrix_mode and (coverage_plan or {}).get("manual_regeneration_id"):
+        # A deliberate Regenerate click must generate a fresh draft rather than
+        # returning a previous writer cache hit. Other paths retain normal caching.
+        cache_input["manual_regeneration_id"] = coverage_plan["manual_regeneration_id"]
+    cache_key = _cache_key(model, cache_input)
     cached = _read_cache(cache_key)
     if cached is not None:
         print(f"Resume LLM cache HIT | {cache_key[:12]} | API call skipped", flush=True)
