@@ -288,6 +288,20 @@ remain a skill without invented work experience. Prefer a genuine related accomp
 over a falsely exact match. Do not add quantified results absent the master. Preserve fixed
 history, exact bullet counts, natural varied verbs and compact two-page layout. Review
 matrix feedback and improve only source-backed omissions; do not try to fool the scorer.
+TARGET FIRST DRAFT: 95% ATS and 95% evidence-backed job fit wherever the verified history
+supports it. Before writing, study every scored requirement and its prewrite_source_opportunities
+entry; plan where each verified full or partial opportunity will appear in the summary, skills,
+or a specific employer bullet. Prioritize required/core duties; express them in explicit,
+natural JD terminology where semantically accurate. Do not simply paraphrase the master or
+preserve irrelevant wording. Translate real engineering activities into the employer's language
+(e.g. program data processing applications, test transformations with documented validation
+rules, maintain deployment automation) without claiming unverified duties. Keep meaningful
+technical/business context and measurable documented achievements. Use the strongest applicable
+work across ALL employers rather than focusing only on Fidelity. On revision compare best and
+most recent scored drafts and change actual summary, skills, and evidence bullets for each
+supported gap. Preserve full matches and never duplicate a previous draft. If no evidence
+supports a requirement, leave it unmet instead of manufacturing experience. Do not add travel,
+office attendance, salary or other eligibility language to a resume just to increase a score.
 """
 
 def build_prompt(job, profile=None, audit_feedback=None, coverage_plan=None):
@@ -388,7 +402,15 @@ def build_prompt(job, profile=None, audit_feedback=None, coverage_plan=None):
         },
     }
     if matrix_mode:
-        prompt["task"] = "Write a credible, job-specific resume from the verified source evidence, using the full matrix; prioritize meaningful project work over keyword count."
+        attempt = int(coverage_plan.get("matrix_draft_attempt") or 1)
+        prompt["task"] = "Aim for 95% ATS and 95% job fit on draft one by covering every defensible requirement with natural, specific, source-backed evidence from the prewriting plan. Prioritize credible project work over keyword count."
+        prompt["optimization_strategy"] = {
+            "attempt":attempt, "ats_target":95, "job_fit_target":95,
+            "approach":("First-pass requirement-to-bullet mapping and complete rewrite of relevant evidence." if attempt==1 else
+                        "Gap-by-gap targeted rewrite against best and latest independent audit; preserve full matches." if attempt==2 else
+                        "Independently rebuild the missing/partial evidence sections using alternative verified accomplishments and avoid both previous wordings."),
+            "source_plan":coverage_plan.get("prewrite_source_opportunities",[]),
+        }
         prompt["technical_source_policy"].update(fidelity_sources=["master_resume_baseline"],
             new_technology_allowed_only_in_fidelity_when_jd_supported=False,
             jd_is_not_candidate_evidence=True)
@@ -404,7 +426,7 @@ def build_prompt(job, profile=None, audit_feedback=None, coverage_plan=None):
             "Preserve valid Fidelity JD alignment and the master-backed Cigna/Target history."
         )
     if matrix_mode and audit_feedback:
-        prompt["task"] = "Refine the best verified draft against the independent evidence matrix. Remove unsupported claims and improve natural relevant project details where backed by the master. Preserve strong evidence and the two-page format."
+        prompt["task"] = "Make a distinct new resume draft using the ranked gaps in the best and most recent independently assessed drafts. Address all supported omissions with specific revised bullets and natural JD terminology; preserve strong verified matches, domain fidelity and the two-page format. Aim at both 95 targets without unsupported claims."
     return prompt
 
 
@@ -1026,8 +1048,13 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
         # A deliberate Regenerate click must generate a fresh draft rather than
         # returning a previous writer cache hit. Other paths retain normal caching.
         cache_input["manual_regeneration_id"] = coverage_plan["manual_regeneration_id"]
+    if matrix_mode:
+        # Deliberate optimization attempts are separate model calls. Never reuse
+        # a previous revision, even when the best draft has not changed.
+        cache_input["matrix_generation_id"] = (coverage_plan or {}).get("matrix_generation_id")
+        cache_input["matrix_draft_attempt"] = (coverage_plan or {}).get("matrix_draft_attempt", 1)
     cache_key = _cache_key(model, cache_input)
-    cached = _read_cache(cache_key)
+    cached = None if matrix_mode and int((coverage_plan or {}).get("matrix_draft_attempt") or 1)>1 else _read_cache(cache_key)
     if cached is not None:
         print(f"Resume LLM cache HIT | {cache_key[:12]} | API call skipped", flush=True)
         return (_normalize_generated_resume(cached, job, matrix_mode=True) if matrix_mode else _normalize_generated_resume(cached, job))

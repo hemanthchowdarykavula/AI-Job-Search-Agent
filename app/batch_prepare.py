@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import uuid
 import json
 import shutil
 from pathlib import Path
@@ -226,7 +228,13 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
     job.matrix_source_only = True
     master = load_master_resume()
     matrix = matrix_quality.extract_matrix(job, coverage_plan)
+    source_plan = matrix_quality.plan_source_evidence(job, matrix, master)
+    generation_id = coverage_plan.get("manual_regeneration_id") or uuid.uuid4().hex
+    seen_drafts = set()
+    last_payload = None
+    last_audit = None
     candidates, history = [], []
+    print(f"FULL JD MATRIX | prewrite evidence planned | requirements={len(matrix)} | supported={sum(r['availability']!='missing' for r in source_plan)}",flush=True)
     best = None
     feedback = None
     attempts = 0
@@ -256,10 +264,23 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
             print(f"FULL JD MATRIX | draft {attempt}/{matrix_quality.MAX_ATTEMPTS} | requirements={len(matrix)}", flush=True)
             path = None
             try:
-                plan = {**coverage_plan, "quality_matrix": matrix}
+                plan = {**coverage_plan, "quality_matrix": matrix,
+                        "prewrite_source_opportunities":source_plan,
+                        "matrix_generation_id":generation_id, "matrix_draft_attempt":attempt,
+                        "target_ats":matrix_quality.TARGET, "target_job_fit":matrix_quality.TARGET}
                 payload = generate_with_llm(job, profile, feedback, coverage_plan=plan)
                 if not payload:
                     raise RuntimeError("LLM resume generation unavailable")
+                fingerprint = hashlib.sha256(json.dumps(payload,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+                if fingerprint in seen_drafts:
+                    history.append({"attempt":attempt,"status":"DUPLICATE_DRAFT","reason":"Writer repeated an earlier draft; not re-scored."})
+                    print(f"FULL JD MATRIX | duplicate draft {attempt}; rejected without review",flush=True)
+                    feedback = matrix_quality.revision_feedback(best["audit"] if best else {},best["payload"] if best else None,
+                                error="You returned a duplicate draft. Rewrite the source-backed gaps in genuinely changed project bullets.",
+                                source_plan=source_plan,last_audit=last_audit,last_payload=payload,history=history)
+                    continue
+                seen_drafts.add(fingerprint)
+                last_payload = payload
                 DRAFT_RESUME_DIR = str(Path(original_dir) / f"matrix-attempt-{attempt}")
                 path, pdf, validation = _render_draft(job, profile, payload, retain_pdf=True)
                 legacy = _make_quality_heuristics_advisory(ats_audit(job, profile, path))
@@ -267,7 +288,7 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
                     history.append({"attempt":attempt, "status":"CONTENT_REJECTED",
                                     "blocking_quality_gates":legacy.get("blocking_quality_gates")})
                     feedback = {**matrix_quality.revision_feedback(best["audit"] if best else legacy,
-                                     best["payload"] if best else payload),
+                                     best["payload"] if best else payload, source_plan=source_plan, last_audit=legacy,last_payload=payload, history=history),
                                 **_critical_audit_feedback(legacy)}
                     _discard_resume_artifact(path)
                     continue
@@ -286,9 +307,11 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
                     best = None
                     for c in candidates:
                         review(c, matrix)
+                    source_plan = matrix_quality.plan_source_evidence(job,matrix,master)
                 eligible = [c for c in candidates if c.get("audit") and c["audit"]["passed"]]
                 best = max(eligible, key=lambda c:matrix_quality.audit_rank(c["audit"]), default=None)
                 audit = candidate["audit"]
+                last_audit = audit
                 history.append({"attempt":attempt,"status":"REVIEWED" if audit["passed"] else "SOURCE_REJECTED",
                                 "ats":audit["internal_ats_score"],"fit":audit["recruiter_fit_score"],
                                 "requirements":len(matrix)})
@@ -296,7 +319,8 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
                 if best and best["audit"]["both_targets_met"]:
                     break
                 feedback = matrix_quality.revision_feedback(best["audit"] if best else audit,
-                           best["payload"] if best else payload)
+                           best["payload"] if best else payload,source_plan=source_plan,
+                           last_audit=audit,last_payload=payload,history=history)
             except matrix_quality.MatrixExpanded as exc:
                 # Repeated omissions invalidate comparisons until a fresh review
                 # can cover the complete fixed matrix.
@@ -307,7 +331,9 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
                 candidates.clear()
                 best = None
                 history.append({"attempt":attempt,"status":"MATRIX_EXPANDED","requirements":len(matrix)})
-                feedback = matrix_quality.revision_feedback({},error="Review the expanded full JD requirement matrix.")
+                source_plan = matrix_quality.plan_source_evidence(job,matrix,master)
+                feedback = matrix_quality.revision_feedback({},error="Review the expanded full JD requirement matrix.",
+                           source_plan=source_plan,last_audit=last_audit,last_payload=last_payload,history=history)
                 last_error = "Independent review found additional material JD requirements."
             except Exception as exc:
                 last_error = str(exc)
@@ -317,7 +343,8 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
                 if path and not any(c["path"]==path for c in candidates):
                     _discard_resume_artifact(path)
                 feedback = matrix_quality.revision_feedback(best["audit"] if best else {},
-                           best["payload"] if best else None,error=last_error[:300] if isinstance(exc,ValueError) else "Review the source, fit and two-page layout before regenerating.")
+                           best["payload"] if best else None,error=last_error[:300] if isinstance(exc,ValueError) else "Review the source, fit and two-page layout before regenerating.",
+                           source_plan=source_plan,last_audit=last_audit,last_payload=last_payload,history=history)
         if not best:
             audit = {"passed":False, "status":"HOLD_RESUME_QUALITY_REVIEW",
                      "evaluation_status":"NO_VERIFIED_PDF", "matrix_version":matrix_quality.VERSION,
@@ -328,6 +355,11 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
                 audit["review_error"] = last_error[:300]
             return None,None,audit,{"passed":False,"reason":audit["error"]},history
         audit = best["audit"]
+        opportunities={r["id"]:r for r in source_plan}
+        audit["uncovered_source_opportunities"]=[r["label"] for r in audit.get("requirement_matrix",[])
+                if r.get("ats_match")!="full" and opportunities.get(r["id"],{}).get("availability") in ("full","partial")]
+        audit["source_evidence_not_documented"]=[r["label"] for r in source_plan if r["availability"]=="missing"]
+        audit["review_required"]=not audit["both_targets_met"]
         audit.update(generation_attempts=attempts, selected_attempt=best["attempt"],
                      optimization_history=history, optimization_limit=matrix_quality.MAX_ATTEMPTS,
                      optimization_result="BOTH_TARGETS_MET" if audit["both_targets_met"] else "BEST_VERIFIED_RESUME_BELOW_TARGET",

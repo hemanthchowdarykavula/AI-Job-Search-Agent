@@ -97,6 +97,45 @@ class MatrixTests(unittest.TestCase):
         self.assertTrue(a["unsupported_claims"])
         self.assertFalse(a["both_targets_met"])
 
+    def test_screening_is_not_resume_score_and_conditional_planning_is_preferred(self):
+        jd=JD+" Must travel 10%. Visa requires 3 days in office. Develop cost estimates as needed. Design travel data pipelines."
+        raw=[dict(r) for r in MATRIX]+[
+            {"label":"Travel availability","priority":"required","type":"qualification","jd_quote":"Must travel 10%"},
+            {"label":"Required in-office attendance","priority":"required","type":"qualification","jd_quote":"Visa requires 3 days in office"},
+            {"label":"Software project cost estimation","priority":"responsibility","type":"experience","jd_quote":"Develop cost estimates as needed"},
+            {"label":"Design travel data pipelines","priority":"responsibility","type":"experience","jd_quote":"Design travel data pipelines"}]
+        matrix=m.normalize_requirements({"requirements":raw},jd)
+        self.assertEqual([r["label"] for r in matrix], [r["label"] for r in MATRIX]+["Software project cost estimation","Design travel data pipelines"])
+        self.assertEqual(matrix[-2]["priority"],"preferred")
+        self.assertEqual(m.expand_matrix(matrix,raw[4:6],jd),matrix)
+
+    def test_prewrite_opportunity_requires_verified_evidence(self):
+        from app import llm_resume_writer as writer
+        job=SimpleNamespace(title="Engineer",description=JD)
+        base={"skills":{"Skills":["Python","Power BI"]},"experience":[{
+             "company":"Finance","bullets":["Designed and monitored financial transaction pipelines"]}]}
+        rows=[
+            {"id":"R01","availability":"full","source_quote":"Python","employer":"","wording_strategy":"List Python"},
+            {"id":"R02","availability":"missing","source_quote":"","employer":"","wording_strategy":"No evidence"},
+            {"id":"R03","availability":"full","source_quote":"Designed and monitored financial transaction pipelines","employer":"Finance","wording_strategy":"Retain work"},
+            {"id":"R04","availability":"full","source_quote":"Power BI","employer":"","wording_strategy":"List Power BI"}]
+        with patch.object(writer,"generate_with_llm",side_effect=lambda j,profile_contract:profile_contract["validate"]({"opportunities":rows})):
+            plan=m.plan_source_evidence(job,MATRIX,base)
+        self.assertEqual([r["availability"] for r in plan],["full","missing","full","full"])
+        rows[2]["employer"]="Not Finance"
+        with patch.object(writer,"generate_with_llm",side_effect=lambda j,profile_contract:profile_contract["validate"]({"opportunities":rows})):
+            with self.assertRaisesRegex(ValueError,"same-employer"):
+                m.plan_source_evidence(job,MATRIX,base)
+
+    def test_feedback_includes_both_draft_gaps_and_source_opportunity(self):
+        a=self.grade(findings())
+        plan=[{"id":"R03","availability":"full","source_quote":"Designed and monitored financial transaction pipelines"}]
+        f=m.revision_feedback(a,{"best":1},source_plan=plan,last_audit=a,last_payload={"latest":2},history=[{"attempt":1}])
+        self.assertEqual(f["target_ats"],95)
+        self.assertEqual(f["most_recent_draft"],{"latest":2})
+        self.assertEqual(next(r for r in f["best_draft_gaps_ranked"] if r["id"]=="R03")["source_opportunity"],plan[0])
+        self.assertIn("R01",f["preserve_full_evidence"])
+
     def test_actual_two_page_pdf_independent_contract(self):
         from reportlab.pdfgen import canvas
         from app import llm_resume_writer as writer
@@ -180,6 +219,7 @@ class OptimizationTests(unittest.TestCase):
                 return {"internal_ats_score":ats,"recruiter_fit_score":fit,
                         "unsupported_claims":[],"both_targets_met":ats>=95 and fit>=95}
             with patch.object(m,"extract_matrix",return_value=MATRIX), \
+                 patch.object(m,"plan_source_evidence",return_value=[]), \
                  patch.object(batch,"generate_with_llm",side_effect=[{"v":1},{"v":2},{"v":3}]) as gen, \
                  patch.object(batch,"_render_draft",side_effect=render), \
                  patch.object(batch,"ats_audit",return_value={"passed":True,"quality_gates":{},"human_quality_score":95}), \
@@ -190,11 +230,49 @@ class OptimizationTests(unittest.TestCase):
                  patch.object(batch,"DRAFT_RESUME_DIR",str(root/"temporary")):
                 path,pdf,a,validation,history=batch._prepare_matrix_resume(job,{}, {})
             self.assertEqual(gen.call_count,3)
+            self.assertEqual([c.kwargs["coverage_plan"]["matrix_draft_attempt"] for c in gen.call_args_list],[1,2,3])
+            self.assertEqual(gen.call_args_list[0].kwargs["coverage_plan"]["target_ats"],95)
+            self.assertIn("prewrite_source_opportunities",gen.call_args_list[0].kwargs["coverage_plan"])
+            self.assertEqual(gen.call_args_list[2].args[2]["previous_ats_score"],92)
             self.assertEqual(a["selected_attempt"],2)
             self.assertEqual(Path(pdf).read_text(),"PDF 2")
             self.assertEqual(a["optimization_result"],"BEST_VERIFIED_RESUME_BELOW_TARGET")
             self.assertTrue(validation["reviewed_pdf"])
             self.assertTrue(gen.call_args.args[2]["matrix_revision"])
+
+    def test_successful_first_draft_stops_and_duplicates_never_re_score(self):
+        for payloads, scores, expected_attempts, expected_reviews in (
+            ([{"v":1}],[(96,96)],1,1),
+            ([{"v":1},{"v":1},{"v":3}],[(80,81),(96,96)],3,2),
+            ([{"v":1},{"v":2}],[(90,91),(96,97)],2,2),
+        ):
+            with self.subTest(payloads=payloads),tempfile.TemporaryDirectory() as folder:
+                root=Path(folder); count=[]
+                def render(*args,**kwargs):
+                    count.append(1);d=root/f"draft{len(count)}";d.mkdir()
+                    doc=d/"resume.docx";pdf=d/"resume.pdf";doc.write_text("doc");pdf.write_text("PDF")
+                    return str(doc),str(pdf),{"passed":True}
+                def promote(doc):
+                    d=root/"final";d.mkdir();p=d/"resume.docx";Path(doc).replace(p);return str(p)
+                audits=[{"internal_ats_score":a,"recruiter_fit_score":b,"unsupported_claims":[],
+                         "both_targets_met":a>=95 and b>=95} for a,b in scores]
+                job=SimpleNamespace(title="Engineer",company="Example",description=JD)
+                with patch.object(m,"extract_matrix",return_value=MATRIX), \
+                     patch.object(m,"plan_source_evidence",return_value=[]), \
+                     patch.object(batch,"generate_with_llm",side_effect=payloads) as gen, \
+                     patch.object(batch,"_render_draft",side_effect=render), \
+                     patch.object(batch,"ats_audit",return_value={"passed":True,"quality_gates":{},"human_quality_score":95}), \
+                     patch.object(batch,"Document"),patch.object(batch,"_experience_bullets",return_value={}), \
+                     patch.object(m,"assess_pdf",side_effect=audits) as review, \
+                     patch.object(batch,"_promote_approved_resume",side_effect=promote), \
+                     patch.object(batch,"validate_docx_pdf_parity",return_value={"passed":True}), \
+                     patch.object(batch,"DRAFT_RESUME_DIR",str(root/"temporary")):
+                    path,pdf,a,validation,history=batch._prepare_matrix_resume(job,{}, {})
+                self.assertEqual(gen.call_count,expected_attempts)
+                self.assertEqual(review.call_count,expected_reviews)
+                self.assertTrue(a["both_targets_met"])
+                if expected_attempts==3:
+                    self.assertEqual(history[1]["status"],"DUPLICATE_DRAFT")
 
     def test_manual_partial_jd_never_calls_writer(self):
         import json
@@ -227,6 +305,25 @@ class OptimizationTests(unittest.TestCase):
         self.assertNotEqual(keys[0],keys[1])
         self.assertEqual(keys[1],keys[2])
         self.assertNotEqual(keys[1],keys[3])
+
+    def test_revision_always_calls_model_instead_of_cache(self):
+        from app import llm_resume_writer as writer
+        import os
+        job=SimpleNamespace(title="Engineer",company="Example",description="Python")
+        with patch.dict(os.environ,{"OPENAI_API_KEY":"test-only"}), \
+             patch.object(writer,"build_prompt",return_value={"same":"prompt"}), \
+             patch.object(writer,"_read_cache",return_value={"summary":"cached"}) as cache, \
+             patch.object(writer,"_call_responses_api",return_value={"output_text":'{"summary":"fresh"}'}) as api, \
+             patch.object(writer,"_summary_contract_violations",return_value=[]), \
+             patch.object(writer,"_write_cache"), \
+             patch.object(writer,"_normalize_generated_resume",side_effect=lambda x,*a,**k:x):
+            for attempt in (1,2,3):
+                result=writer.generate_with_llm(job,coverage_plan={"quality_matrix":MATRIX,
+                           "matrix_generation_id":"single-run","matrix_draft_attempt":attempt})
+                self.assertEqual(result["summary"],"cached" if attempt==1 else "fresh")
+        self.assertEqual(cache.call_count,1)
+        self.assertEqual(api.call_count,2)
+        self.assertNotEqual(api.call_args_list[0].kwargs["cache_key"],api.call_args_list[1].kwargs["cache_key"])
 
     def test_manual_writer_keeps_evidence_context_and_fixed_domains(self):
         from app.llm_resume_writer import build_prompt

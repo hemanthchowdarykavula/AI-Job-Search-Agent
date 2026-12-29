@@ -1558,11 +1558,11 @@ function matrixMeta(r){
   if(location.pathname.startsWith("/profile-2/"))return "";
   let a=r.ats_audit||{}, score=a.internal_ats_score, fit=a.recruiter_fit_score;
   if(score==null)return "";
-  let label=a.matrix_version?(a.both_targets_met?"95% targets met":"Below 95% target"):"Legacy score · regenerate to re-evaluate";
+  let label=a.matrix_version?(a.both_targets_met?"95% targets met":"Below 95% target · review before applying"):"Legacy score · regenerate to re-evaluate";
   if(a.optimization_result==="PREVIOUS_BEST_RETAINED"){
     label="Previous resume retained"+(a.last_regeneration_outcome==="NEW_REVIEW_FAILED"?" · new review failed":" · no improved draft")+(a.matrix_version?"":" · legacy scores");
   }
-  let details=a.matrix_version?' · '+esc(a.requirements_evaluated)+' JD criteria · '+esc(a.generation_attempts)+' draft(s)':'';
+  let details=a.matrix_version?' · '+esc(a.requirements_evaluated)+' JD criteria · '+esc(a.generation_attempts)+' draft(s)'+(a.selected_attempt?' · selected '+esc(a.selected_attempt):''):'';
   let gaps=a.matrix_version&&(a.missing_jd_keywords||[]).length?'<span>Gaps: '+esc(a.missing_jd_keywords.slice(0,5).join("; "))+'</span>':'';
   return '<span>ATS '+esc(score)+'% · Fit '+esc(fit??"—")+'% · '+esc(label)+details+'</span>'+gaps;
 }
