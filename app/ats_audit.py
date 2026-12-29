@@ -398,8 +398,11 @@ def ats_audit(job, profile, resume_path):
 
     domain_violations = _domain_coherence_violations(by_company)
     temporal_violations = _temporal_credibility_violations(by_company)
-    cloud_modes = employer_cloud_modes(job.description or "")
-    cloud_violations = cloud_policy_violations(_experience_cloud_text(paragraphs), job.description or "")
+    # Manual evidence mode preserves the original master cloud, rather than
+    # demanding that the candidate's current employer switch to the JD cloud.
+    cloud_description = "" if getattr(job, "matrix_source_only", False) else job.description or ""
+    cloud_modes = employer_cloud_modes(cloud_description)
+    cloud_violations = cloud_policy_violations(_experience_cloud_text(paragraphs), cloud_description)
     scoring = score_resume_content(keyword_coverage=keyword_coverage,
         experience_coverage=experience_coverage,title_alignment=title_alignment,
         section_score=section_score,bullet_count_score=bullet_count_score,
@@ -495,3 +498,4 @@ def ats_audit(job, profile, resume_path):
         "status": "ATS_PASS" if passed else "HOLD_ATS_REVIEW",
         "note": "Internal ATS/recruiter-fit estimates only; not a proprietary employer ATS score.",
     }
+

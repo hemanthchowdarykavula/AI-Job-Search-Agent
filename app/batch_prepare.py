@@ -8,14 +8,16 @@ from types import SimpleNamespace
 
 from dotenv import load_dotenv
 
-from app.ats_audit import ats_audit
+from app.ats_audit import ats_audit, _experience_bullets
 from app.config import load_profile
 from app.jd_coverage_plan import build_coverage_plan
 from app.llm_resume_writer import generate_with_llm
-from app.master_resume import experience_bullet_counts, master_resume_payload
+from app.master_resume import experience_bullet_counts, master_resume_payload, load_master_resume
 from app.pdf_export import convert_docx_to_pdf_detailed, validate_docx_pdf_parity
 from app.reference_resume_formatter import render_llm_resume
 from app.resume_tailoring_policy import determine_tailoring_policy
+from app import resume_quality_matrix as matrix_quality
+from docx import Document
 
 load_dotenv()
 
@@ -63,7 +65,7 @@ def _discard_resume_artifact(resume_path):
         print(f"WARNING: failed to remove rejected resume artifact {path}: {exc}", flush=True)
 
 
-def _render_draft(job, profile, payload):
+def _render_draft(job, profile, payload, *, retain_pdf=False):
     """Render and hard-validate layout before a draft can enter ATS review.
 
     A screenshot-style artifact with a third page, sparse trailing page, displaced
@@ -84,6 +86,8 @@ def _render_draft(job, profile, payload):
         _discard_resume_artifact(resume)
         raise RuntimeError(f"Resume layout contract failed before promotion: {reason}")
 
+    if retain_pdf:
+        return str(resume), str(draft_pdf), validation
     # The preflight PDF is disposable. Production creates a fresh PDF only after
     # the DOCX also clears the content audit and is promoted to the final directory.
     if draft_pdf:
@@ -213,6 +217,138 @@ def _render_error_feedback(exc):
     }
 
 
+def _prepare_matrix_resume(job, profile, coverage_plan):
+    """Generate up to three full-JD drafts, independently assess validated PDFs,
+    and promote the strongest source-backed candidate. Never promote an
+    unreviewed or factually invalid PDF, even when its keyword score is high.
+    """
+    global DRAFT_RESUME_DIR
+    job.matrix_source_only = True
+    master = load_master_resume()
+    matrix = matrix_quality.extract_matrix(job, coverage_plan)
+    candidates, history = [], []
+    best = None
+    feedback = None
+    attempts = 0
+    last_error = None
+    original_dir = DRAFT_RESUME_DIR
+
+    def review(candidate, current_matrix):
+        candidate["audit"] = None
+        scored = matrix_quality.assess_pdf(job, current_matrix, master, candidate["pdf"],
+                                           candidate["experience"], candidate["legacy"])
+        # Do not expose the old optimistic keyword/scoring results as final.
+        result = {**candidate["legacy"], **scored}
+        result["passed"] = not result["unsupported_claims"]
+        result["quality_gate_passed"] = result["passed"]
+        result["status"] = ("ATS_PASS" if result["both_targets_met"] else
+                            "ATS_BELOW_TARGET" if result["passed"] else "HOLD_CONTENT_CORRECTNESS")
+        if result["unsupported_claims"]:
+            result["blocking_quality_gates"] = [*result.get("blocking_quality_gates", []), "source_evidence"]
+        result["strict_audit_passed"] = bool(result["passed"] and result["both_targets_met"])
+        result["quality_heuristics_are_advisory"] = False
+        result["decision_note"] = "Independent evidence-scored PDF; below-target evidence gaps remain visible. Only source-backed content and validated two-page PDFs can be promoted."
+        candidate["audit"] = result
+
+    try:
+        for attempt in range(1, matrix_quality.MAX_ATTEMPTS+1):
+            attempts = attempt
+            print(f"FULL JD MATRIX | draft {attempt}/{matrix_quality.MAX_ATTEMPTS} | requirements={len(matrix)}", flush=True)
+            path = None
+            try:
+                plan = {**coverage_plan, "quality_matrix": matrix}
+                payload = generate_with_llm(job, profile, feedback, coverage_plan=plan)
+                if not payload:
+                    raise RuntimeError("LLM resume generation unavailable")
+                DRAFT_RESUME_DIR = str(Path(original_dir) / f"matrix-attempt-{attempt}")
+                path, pdf, validation = _render_draft(job, profile, payload, retain_pdf=True)
+                legacy = _make_quality_heuristics_advisory(ats_audit(job, profile, path))
+                if not legacy["passed"]:
+                    history.append({"attempt":attempt, "status":"CONTENT_REJECTED",
+                                    "blocking_quality_gates":legacy.get("blocking_quality_gates")})
+                    feedback = {**matrix_quality.revision_feedback(best["audit"] if best else legacy,
+                                     best["payload"] if best else payload),
+                                **_critical_audit_feedback(legacy)}
+                    _discard_resume_artifact(path)
+                    continue
+                candidate = {"attempt":attempt,"path":path,"pdf":pdf,"validation":validation,
+                             "legacy":legacy,"payload":payload,
+                             "experience":_experience_bullets(Document(path).paragraphs), "audit":None}
+                candidates.append(candidate)
+                try:
+                    review(candidate, matrix)
+                except matrix_quality.MatrixExpanded as exc:
+                    # Re-score every retained PDF against the expanded denominator.
+                    # Never compare an optimistic old denominator to a new one.
+                    matrix = exc.matrix
+                    for c in candidates:
+                        c["audit"] = None
+                    best = None
+                    for c in candidates:
+                        review(c, matrix)
+                eligible = [c for c in candidates if c.get("audit") and c["audit"]["passed"]]
+                best = max(eligible, key=lambda c:matrix_quality.audit_rank(c["audit"]), default=None)
+                audit = candidate["audit"]
+                history.append({"attempt":attempt,"status":"REVIEWED" if audit["passed"] else "SOURCE_REJECTED",
+                                "ats":audit["internal_ats_score"],"fit":audit["recruiter_fit_score"],
+                                "requirements":len(matrix)})
+                print(f"FULL JD MATRIX | ATS={audit['internal_ats_score']} | fit={audit['recruiter_fit_score']} | passed={audit['passed']}",flush=True)
+                if best and best["audit"]["both_targets_met"]:
+                    break
+                feedback = matrix_quality.revision_feedback(best["audit"] if best else audit,
+                           best["payload"] if best else payload)
+            except matrix_quality.MatrixExpanded as exc:
+                # Repeated omissions invalidate comparisons until a fresh review
+                # can cover the complete fixed matrix.
+                matrix = exc.matrix
+                for c in candidates:
+                    c["audit"] = None
+                    _discard_resume_artifact(c["path"])
+                candidates.clear()
+                best = None
+                history.append({"attempt":attempt,"status":"MATRIX_EXPANDED","requirements":len(matrix)})
+                feedback = matrix_quality.revision_feedback({},error="Review the expanded full JD requirement matrix.")
+                last_error = "Independent review found additional material JD requirements."
+            except Exception as exc:
+                last_error = str(exc)
+                history.append({"attempt":attempt,"status":"GENERATION_OR_REVIEW_ERROR","error_type":type(exc).__name__})
+                print(f"FULL JD MATRIX | draft {attempt} failed: {type(exc).__name__}",flush=True)
+                if path and not any(c["path"]==path for c in candidates):
+                    _discard_resume_artifact(path)
+                feedback = matrix_quality.revision_feedback(best["audit"] if best else {},
+                           best["payload"] if best else None,error="Review the source, fit and two-page layout before regenerating.")
+        if not best:
+            audit = {"passed":False, "status":"HOLD_RESUME_QUALITY_REVIEW",
+                     "evaluation_status":"NO_VERIFIED_PDF", "matrix_version":matrix_quality.VERSION,
+                     "internal_ats_score":None,"recruiter_fit_score":None,"both_targets_met":False,
+                     "generation_attempts":attempts,"optimization_history":history,
+                     "error":"No draft passed complete-JD evidence and layout review. Retry after verifying the exact posting and source experience."}
+            if last_error:
+                audit["review_error"] = last_error[:300]
+            return None,None,audit,{"passed":False,"reason":audit["error"]},history
+        audit = best["audit"]
+        audit.update(generation_attempts=attempts, selected_attempt=best["attempt"],
+                     optimization_history=history, optimization_limit=matrix_quality.MAX_ATTEMPTS,
+                     optimization_result="BOTH_TARGETS_MET" if audit["both_targets_met"] else "BEST_VERIFIED_RESUME_BELOW_TARGET",
+                     generation_source="openai_jd_tailored_format_preserving")
+        # Promote the identical reviewed artifact, not an unchecked second PDF conversion.
+        path = _promote_approved_resume(best["path"])
+        pdf = str(Path(path).with_suffix(".pdf"))
+        shutil.move(best["pdf"],pdf)
+        try:
+            Path(best["path"]).parent.rmdir()
+        except OSError:
+            pass
+        validation = validate_docx_pdf_parity(path,pdf)
+        validation.update(attempts=best["validation"].get("attempts",1),
+                          renderer=best["validation"].get("renderer"), reviewed_pdf=True)
+        return path,pdf,audit,validation,history
+    finally:
+        DRAFT_RESUME_DIR = original_dir
+        for candidate in candidates:
+            _discard_resume_artifact(candidate["path"])
+
+
 def _matches(raw, company=None, title=None, external_id=None):
     if external_id and raw.get("external_id") != external_id:
         return False
@@ -297,6 +433,7 @@ def prepare(
         pdf_path = None
         tailoring_policy = None
         attempts = 0
+        matrix_mode = bool(report.get("manual_path") and raw.get("description_complete"))
 
         try:
             if not (
@@ -308,6 +445,8 @@ def prepare(
                     "Job description is not usable for safe resume preparation; run app.jd_finalizer first."
                 )
 
+            if report.get("manual_path") and not raw.get("description_complete"):
+                raise RuntimeError("Full JD required for manual resume generation. No generic fallback is generated.")
             coverage_plan = build_coverage_plan(job, profile)
             tailoring_policy = determine_tailoring_policy(job, coverage_plan)
             use_master_resume = _should_use_master_resume(raw, coverage_plan)
@@ -320,7 +459,10 @@ def prepare(
                 flush=True,
             )
 
-            if use_master_resume:
+            if matrix_mode:
+                resume,pdf_path,audit,artifact_validation,audit_history = _prepare_matrix_resume(job,profile,coverage_plan)
+                attempts = audit.get("generation_attempts",0)
+            elif use_master_resume:
                 resume = _render_base_resume(job, profile)
                 audit = {
                     "passed": True,
@@ -392,9 +534,10 @@ def prepare(
                 audit["generation_attempts"] = attempts
                 audit["generation_source"] = "openai_jd_tailored_format_preserving"
 
-            artifact_validation = {"passed": False, "reason": "PDF conversion not attempted", "attempts": 0}
+            if not matrix_mode:
+                artifact_validation = {"passed": False, "reason": "PDF conversion not attempted", "attempts": 0}
 
-            if audit["passed"]:
+            if audit["passed"] and not matrix_mode:
                 resume = _promote_approved_resume(resume)
                 if audit_history:
                     audit_history[-1]["resume_path"] = str(resume)
@@ -413,7 +556,7 @@ def prepare(
                     history["resume_path"] = None
                 resume = None
                 pdf_path = None
-                next_action = "HOLD_ATS_REVIEW"
+                next_action = "HOLD_RESUME_QUALITY_REVIEW" if matrix_mode else "HOLD_ATS_REVIEW"
             elif not artifact_validation["passed"]:
                 # The final conversion must independently re-pass the same hard
                 # two-page master-like layout contract used during draft preflight.
@@ -535,3 +678,4 @@ if __name__ == "__main__":
     counts = {action: sum(row["next_action"] == action for row in rows) for action in actions}
     print(json.dumps({"prepared": len(rows), **counts}, indent=2))
     print(f"Saved manifest to {args.output}")
+

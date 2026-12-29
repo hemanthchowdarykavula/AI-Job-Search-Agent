@@ -271,10 +271,30 @@ def _sanitize_audit_feedback(audit_feedback):
     return safe
 
 
+MATRIX_WRITER_RULES = """
+FULL-JD EVIDENCE MODE (overrides any conflicting earlier instructions):
+The job description is a target, never proof of candidate experience. Use ONLY the uploaded
+master and documented facts. Do not add unfamiliar tools, domains, project details, metrics,
+qualifications or hands-on responsibilities merely because a JD lists them. Use the requirements
+matrix to prioritize truthful evidence and retain distinct verified work, not repeat keywords.
+Fidelity bullets must describe financial/trading/investment data projects only; Cigna bullets
+healthcare/claims/eligibility projects only; Target bullets retail/POS/inventory/e-commerce
+projects only. Each bullet should read as a concrete senior engineer's real contribution:
+action + technical method + data/system + business purpose or documented outcome, naturally
+written and concise. Never insert healthcare/retail context in Fidelity or cross-domain
+claims in Cigna/Target. Retain original employer cloud/work evidence; do not switch cloud
+to match a JD if the source does not establish that cloud for that role. A listed skill may
+remain a skill without invented work experience. Prefer a genuine related accomplishment
+over a falsely exact match. Do not add quantified results absent the master. Preserve fixed
+history, exact bullet counts, natural varied verbs and compact two-page layout. Review
+matrix feedback and improve only source-backed omissions; do not try to fool the scorer.
+"""
+
 def build_prompt(job, profile=None, audit_feedback=None, coverage_plan=None):
     coverage_plan = coverage_plan or {}
     description = job.description or ""
-    cloud_modes = employer_cloud_modes(description)
+    matrix_mode = bool(coverage_plan.get("quality_matrix"))
+    cloud_modes = employer_cloud_modes("" if matrix_mode else description)
     policy = determine_tailoring_policy(job, coverage_plan)
     prompt = {
         "task": (
@@ -367,6 +387,15 @@ def build_prompt(job, profile=None, audit_feedback=None, coverage_plan=None):
             "material_jd_requirements_should_map_to_credible_resume_evidence": True,
         },
     }
+    if matrix_mode:
+        prompt["task"] = "Write a credible, job-specific resume from the verified source evidence, using the full matrix; prioritize meaningful project work over keyword count."
+        prompt["technical_source_policy"].update(fidelity_sources=["master_resume_baseline"],
+            new_technology_allowed_only_in_fidelity_when_jd_supported=False,
+            jd_is_not_candidate_evidence=True)
+        prompt["employer_cloud_credibility_policy"]["fidelity_rule"] = "Keep the master-backed Fidelity cloud, not a job-description-only cloud."
+        prompt["skills_policy"].update(new_fidelity_jd_tools_may_be_added=False,
+            add_gcp_category_when_fidelity_selects_gcp=False,allow_new_categories_when_jd_supported=True)
+        prompt["matrix_writer_rules"] = MATRIX_WRITER_RULES
     if audit_feedback:
         prompt["revision_mode"] = True
         prompt["audit_feedback"] = _sanitize_audit_feedback(audit_feedback)
@@ -374,6 +403,8 @@ def build_prompt(job, profile=None, audit_feedback=None, coverage_plan=None):
             "Regenerate the same resume and correct the supplied factual/historical/cloud/structural issue. "
             "Preserve valid Fidelity JD alignment and the master-backed Cigna/Target history."
         )
+    if matrix_mode and audit_feedback:
+        prompt["task"] = "Refine the best verified draft against the independent evidence matrix. Remove unsupported claims and improve natural relevant project details where backed by the master. Preserve strong evidence and the two-page format."
     return prompt
 
 
@@ -781,13 +812,13 @@ def _assert_no_duplicate_technologies(skills: dict, experience: list[dict]) -> N
             )
 
 
-def _normalize_generated_resume(result: dict, job) -> dict:
+def _normalize_generated_resume(result: dict, job, *, matrix_mode=False) -> dict:
     normalized = deepcopy(result)
     description = job.description or ""
 
     # First establish a provisional technology vocabulary so historical
     # credibility checks can validate the generated employer bullets.
-    provisional_skills = _normalize_skills(normalized.get("skills"), description)
+    provisional_skills = _normalize_skills(normalized.get("skills"), "" if matrix_mode else description)
 
     # Finalize all employer bullets before deciding the top Technical Skills.
     normalized["experience"] = _normalize_experience(
@@ -988,11 +1019,13 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
             _write_cache(cache_key,result)
         return accepted
     prompt = build_prompt(job, profile, audit_feedback, coverage_plan)
-    cache_key = _cache_key(model, prompt)
+    matrix_mode = bool((coverage_plan or {}).get("quality_matrix"))
+    instructions = SYSTEM_PROMPT + MATRIX_WRITER_RULES if matrix_mode else None
+    cache_key = _cache_key(model, {"matrix_writer":instructions,"prompt":prompt} if matrix_mode else prompt)
     cached = _read_cache(cache_key)
     if cached is not None:
         print(f"Resume LLM cache HIT | {cache_key[:12]} | API call skipped", flush=True)
-        return _normalize_generated_resume(cached, job)
+        return _normalize_generated_resume(cached, job, matrix_mode=matrix_mode)
 
     print(f"Resume LLM cache MISS | {cache_key[:12]} | calling API", flush=True)
     payload = _call_responses_api(
@@ -1001,7 +1034,8 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
         model,
         prompt,
         cache_key=cache_key,
-        request_kind="initial",
+        request_kind="matrix_resume_draft" if matrix_mode else "initial",
+        **({"instructions":instructions} if matrix_mode else {}),
     )
 
     text = _extract_output_text(payload)
@@ -1033,6 +1067,7 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
             retry_prompt,
             cache_key=cache_key,
             request_kind="summary_retry",
+            **({"instructions":instructions} if matrix_mode else {}),
         )
         retry_text = _extract_output_text(retry_payload)
         try:
@@ -1048,4 +1083,5 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
     # Cache the successful model response before deterministic normalization
     # and rendering. A later layout/PDF failure must never buy the same generation again.
     _write_cache(cache_key, result)
-    return _normalize_generated_resume(result, job)
+    return _normalize_generated_resume(result, job, matrix_mode=matrix_mode)
+

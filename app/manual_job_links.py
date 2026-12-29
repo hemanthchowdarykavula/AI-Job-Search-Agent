@@ -569,9 +569,20 @@ def fetch_manual_job(url: str) -> dict:
         str(initial_meta.get("description") or "").strip(),
         str(description or "").strip(),
     ]
-    if authoritative_description and _looks_like_usable_jd(authoritative_description, provider or "manual_link"):
-        best_description = authoritative_description
-        description_source = authoritative_raw.get("metadata_resolution_source") or ("jsonld_resolved" if resolved_meta.get("description") else "jsonld_submitted")
+    # Prefer a complete exact-posting description over an earlier short but
+    # usable excerpt. Structured/resolver sources precede generic page text.
+    candidates = [
+        (authoritative_description, authoritative_raw.get("metadata_resolution_source") or "shared_finalizer"),
+        (str(resolved_meta.get("description") or "").strip(), "jsonld_resolved"),
+        (str(initial_meta.get("description") or "").strip(), "jsonld_submitted"),
+        (str(description or "").strip(), "submitted_detail"),
+    ]
+    complete_candidates = [(desc, source) for desc, source in candidates
+                           if desc and _looks_like_complete_jd(desc, provider or "manual_link")]
+    if complete_candidates:
+        best_description, description_source = complete_candidates[0]
+    elif authoritative_description and _looks_like_usable_jd(authoritative_description, provider or "manual_link"):
+        best_description, description_source = candidates[0]
     else:
         best_description = max(descriptions, key=len, default="")
         description_source = "best_available"
@@ -747,16 +758,25 @@ def _get(key: str) -> tuple[dict, dict]:
 
 def process_job(key: str, force_refetch: bool = False) -> dict:
     state, row = _get(key)
-    previous = dict(row) if (_profile2.get() and row.get("profile2_score_optimization")
+    previous = dict(row) if ((row.get("profile2_score_optimization") if _profile2.get() else row.get("manual_matrix_optimization"))
                             and row.get("pdf_path") and Path(row["pdf_path"]).is_file()) else None
     def preserve_best(result):
         if not previous:
             return result
-        from app.profile2_resume import audit_rank
         old_audit=previous.get("ats_audit") or {}
         new_audit=result.get("ats_audit") or {}
+        if _profile2.get():
+            from app.profile2_resume import audit_rank
+            comparable = True
+        else:
+            from app.resume_quality_matrix import audit_rank
+            def matrix_signature(audit):
+                return sorted((x.get("label"),x.get("priority"),x.get("type")) for x in audit.get("requirement_matrix", []))
+            comparable = bool(old_audit.get("matrix_version") and
+                              old_audit.get("matrix_version") == new_audit.get("matrix_version") and
+                              matrix_signature(old_audit)==matrix_signature(new_audit))
         if (result.get("next_action")=="READY_TO_APPLY" and
-                audit_rank(new_audit)>=audit_rank(old_audit)):
+                (not comparable or audit_rank(new_audit)>=audit_rank(old_audit))):
             return result
         # Keep the previously validated file and measured score when a refresh
         # cannot improve it. Do not silently replace it with a worse version.
@@ -853,7 +873,7 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
         elif raw.get("company_verified") is False or _clean_company_label(raw.get("company")) in {"", "Company"}:
             ignore_status = "IGNORED_INCOMPLETE_JOB"
             ignore_reason = "The employer identity could not be verified from the supplied/resolved page."
-        elif _profile2.get() and not raw.get("description_complete"):
+        elif not raw.get("description_complete"):
             ignore_status = "HOLD_INCOMPLETE_JD"
             ignore_reason = "The full job description could not be verified. Retry or paste the complete JD from the exact job posting; no base-resume substitute was generated."
         else:
@@ -866,7 +886,7 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
                 "next_action": ignore_status,
                 "company": _clean_company_label(raw.get("company")) or "",
                 "title": _clean_job_title(raw.get("title")) or "",
-                "description": raw.get("description", "") if _profile2.get() else "",
+                "description": raw.get("description", ""),
                 "description_usable": bool(raw.get("description_usable")),
                 "description_complete": bool(raw.get("description_complete")),
                 "source": raw.get("source") or row.get("source") or "manual_link",
@@ -883,7 +903,7 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
                 "ignore_reason": ignore_reason,
                 "updated_at": _now(),
             })
-            if _profile2.get():
+            if not previous:
                 row.update(pdf_path=None, resume_path=None, ats_audit=None,
                            resume_source_label=None, requisition_id=raw.get("requisition_id"))
             state = _load_state()
@@ -897,10 +917,8 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
             )
             return _public(row)
 
-        # Full JD: tailor through the shared resume writer.
-        # Partial but usable JD: use the uploaded master resume, unchanged in
-        # content, via batch_prepare's existing master-rendering branch.
-        # Missing JD or unverified company/title remain blocked above.
+        # Only full, verified JD text reaches the manual writer. Partial JDs
+        # are held, rather than substituting a generic master resume.
         raw["force_jd_tailoring"] = bool(raw.get("description_complete"))
         if not raw["force_jd_tailoring"]:
             raw["tailoring_mode"] = "BASE_RESUME_CONSERVATIVE"
@@ -945,7 +963,7 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
         if _profile2.get():
             result = preserve_best(run_shared_resume_pipeline(raw,artifact_dir=_artifact_dir(),work_dir=_work_dir()))
         else:
-            result = run_shared_resume_pipeline(raw)
+            result = preserve_best(run_shared_resume_pipeline(raw))
         row.update({
             "status": result.get("next_action") or "HOLD_RESUME_ERROR",
             "next_action": result.get("next_action"),
@@ -981,6 +999,8 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
         row["updated_at"] = _now()
     if _profile2.get():
         row.pop("profile2_score_optimization",None)
+    else:
+        row.pop("manual_matrix_optimization",None)
     state = _load_state()
     if key in state["jobs"]:
         prior = state["jobs"][key]
@@ -1226,6 +1246,15 @@ def api_retry(key: str, background_tasks: BackgroundTasks):
     state, row = _get(key)
     if row.get("application_status") == "SUBMITTED_CONFIRMED":
         return {"ok": True, "job": _public(row), "queued": False}
+    if _is_processing(row):
+        return {"ok": True, "job": _public(row), "queued": False}
+    if (not _profile2.get() and row.get("status")=="READY_TO_APPLY" and row.get("description_complete")
+            and row.get("description") and row.get("pdf_path")):
+        row.update(status="PENDING", next_action=None, error=None, manual_matrix_optimization=True, updated_at=_now())
+        state["jobs"][key]=row
+        _save_state(state)
+        background_tasks.add_task(process_jobs,[key])
+        return {"ok":True,"job":_public(row),"queued":True}
     row.update({
         "status": "PENDING",
         "next_action": None,
@@ -1249,6 +1278,21 @@ def api_retry(key: str, background_tasks: BackgroundTasks):
     else:
         background_tasks.add_task(process_jobs, [key])
     return {"ok": True, "job": _public(row), "queued": True}
+
+
+@router.post("/api/manual-links/{key:path}/full-jd")
+def api_full_jd(key: str, body: ManualEdit, background_tasks: BackgroundTasks):
+    state,row = _get(key)
+    if row.get("application_status")=="SUBMITTED_CONFIRMED" or _is_processing(row):
+        raise HTTPException(409,"This job is already applied or processing.")
+    if not row.get("company_verified") or not row.get("title_verified"):
+        raise HTTPException(400,"Verify the exact job title and employer first.")
+    description = (body.description or "").strip()
+    if not _looks_like_complete_jd(description,row.get("source") or "manual_link"):
+        raise HTTPException(400,"Paste the complete official posting, including duties and qualifications.")
+    updated = edit_job(key, ManualEdit(description=description))
+    background_tasks.add_task(process_jobs,[key])
+    return {"ok":True,"job":updated,"queued":True}
 
 
 @router.patch("/api/manual-links/{key:path}")
@@ -1497,6 +1541,15 @@ function renderDateTabs(){
   datePicker.value=selectedDate||"";
 }
 function ats(r){let label=r.ats_label||((r.ats_provider||"Direct employer page").replaceAll("_"," "));return r.ats_tenant?label+" · "+r.ats_tenant:label}
+function matrixMeta(r){
+  if(location.pathname.startsWith("/profile-2/"))return "";
+  let a=r.ats_audit||{}, score=a.internal_ats_score, fit=a.recruiter_fit_score;
+  if(score==null)return "";
+  let label=a.matrix_version?(a.both_targets_met?"95% targets met":"Below 95% target"):"Legacy score · optimize to re-evaluate";
+  let details=a.matrix_version?' · '+esc(a.requirements_evaluated)+' JD criteria · '+esc(a.generation_attempts)+' draft(s)':'';
+  let gaps=a.matrix_version&&(a.missing_jd_keywords||[]).length?'<span>Gaps: '+esc(a.missing_jd_keywords.slice(0,5).join("; "))+'</span>':'';
+  return '<span>ATS '+esc(score)+'% · Fit '+esc(fit??"—")+'% · '+esc(label)+details+'</span>'+gaps;
+}
 function labelStatus(v){return String(v||"Needs attention").replaceAll("_"," ").toLowerCase().replace(/\b\w/g,m=>m.toUpperCase())}
 function reason(r){return r.ignore_reason||r.error||((r.status||"").includes("INCOMPLETE")?"The exact job metadata or full JD could not be verified.":"This link did not complete the production quality gates.")}
 function syncBatch(d){
@@ -1530,14 +1583,14 @@ function render(){
   jobs.innerHTML=visibleRows.map(r=>{
     let applied=r.application_status==="SUBMITTED_CONFIRMED";
     let meta=[ats(r),r.requisition_id?("Req "+r.requisition_id):"Manual link"].filter(Boolean);
-    return '<div class="row"><div class="jobInfo"><div class="title">'+esc(r.title||"Job opening")+'</div><div class="meta"><span class="company">'+esc(r.company||"Company")+'</span><span class="metaDot">•</span><span>'+esc(meta[0]||"Direct employer page")+'</span>'+(meta[1]?'<span class="metaDot">•</span><span>'+esc(meta[1])+'</span>':'')+'</div><div class="meta" style="margin-top:5px"><span>Updated '+esc(nice(r.updated_at))+'</span></div></div><div class="statusCell"><span class="badge '+(applied?'applied':'ready')+'">'+(applied?'Applied':'Ready to apply')+'</span></div><div class="created">'+(applied?nice(r.submitted_at||r.updated_at):"—")+'</div><div class="actions">'+(r.url?'<a class="btn primary" href="'+esc(r.url)+'" target="_blank" rel="noopener">Open Job</a>':'<span></span>')+(r.resume_url?'<a class="btn" href="'+esc(r.resume_url)+'" target="_blank" rel="noopener">View Resume</a>':'<span></span>')+(!applied?'<button class="btn" data-applied="'+esc(r.key)+'">✓ Mark Applied</button>':'<span class="badge applied">✓ Applied</span>')+'<div class="menuWrap"><button class="btn" data-menu="1">•••</button><div class="menu"><button class="btn deleteBtn" data-delete="'+esc(r.key)+'">Delete</button></div></div></div></div>';
+    return '<div class="row"><div class="jobInfo"><div class="title">'+esc(r.title||"Job opening")+'</div><div class="meta"><span class="company">'+esc(r.company||"Company")+'</span><span class="metaDot">•</span><span>'+esc(meta[0]||"Direct employer page")+'</span>'+(meta[1]?'<span class="metaDot">•</span><span>'+esc(meta[1])+'</span>':'')+'</div><div class="meta" style="margin-top:5px"><span>Updated '+esc(nice(r.updated_at))+'</span>'+matrixMeta(r)+'</div></div><div class="statusCell"><span class="badge '+(applied?'applied':'ready')+'">'+(applied?'Applied':'Ready to apply')+'</span></div><div class="created">'+(applied?nice(r.submitted_at||r.updated_at):"—")+'</div><div class="actions">'+(r.url?'<a class="btn primary" href="'+esc(r.url)+'" target="_blank" rel="noopener">Open Job</a>':'<span></span>')+(r.resume_url?'<a class="btn" href="'+esc(r.resume_url)+'" target="_blank" rel="noopener">View Resume</a>':'<span></span>')+(!applied?'<button class="btn" data-applied="'+esc(r.key)+'">✓ Mark Applied</button>':'<span class="badge applied">✓ Applied</span>')+(!applied&&!location.pathname.startsWith("/profile-2/")?'<button class="btn" data-retry="'+esc(r.key)+'">Optimize Resume</button>':'')+'<div class="menuWrap"><button class="btn" data-menu="1">•••</button><div class="menu"><button class="btn deleteBtn" data-delete="'+esc(r.key)+'">Delete</button></div></div></div></div>';
   }).join("")||'<div class="empty"><b>No completed resumes yet</b>Ready jobs will appear here automatically after extraction, tailoring, and validation finish.</div>';
 }
 function renderAttention(){
   let visibleAttention=attentionRows.filter(inSelectedDate);
   attentionSection.classList.toggle("hidden",visibleAttention.length===0);
   attentionJobs.innerHTML=visibleAttention.map(r=>{
-    return '<div class="row attentionRow"><div><div class="title">'+esc(r.title||"Unresolved job")+'</div><div class="company">'+esc(r.company||"Company not verified")+'</div><div class="meta">'+esc(ats(r))+' · '+nice(r.updated_at)+'</div></div><div><span class="badge warn">'+esc(labelStatus(r.status))+'</span></div><div class="reason">'+esc(reason(r))+'</div><div class="actions">'+(r.url?'<a class="btn" href="'+esc(r.url)+'" target="_blank" rel="noopener">Open Job</a>':'')+'<button class="btn primary" data-retry="'+esc(r.key)+'">↻ Retry</button><button class="btn danger" data-delete="'+esc(r.key)+'">Delete</button></div></div>';
+    return '<div class="row attentionRow"><div><div class="title">'+esc(r.title||"Unresolved job")+'</div><div class="company">'+esc(r.company||"Company not verified")+'</div><div class="meta">'+esc(ats(r))+' · '+nice(r.updated_at)+'</div></div><div><span class="badge warn">'+esc(labelStatus(r.status))+'</span></div><div class="reason">'+esc(reason(r))+'</div><div class="actions">'+(r.url?'<a class="btn" href="'+esc(r.url)+'" target="_blank" rel="noopener">Open Job</a>':'')+'<button class="btn primary" data-retry="'+esc(r.key)+'">↻ Retry</button>'+(!location.pathname.startsWith("/profile-2/")&&r.company_verified&&r.title_verified&&!r.description_complete?'<button class="btn" data-paste-full="'+esc(r.key)+'">Paste Full JD</button>':'')+'<button class="btn danger" data-delete="'+esc(r.key)+'">Delete</button></div></div>';
   }).join("");
 }
 addBtn.onclick=async()=>{
@@ -1556,6 +1609,16 @@ document.addEventListener("click",async e=>{
   if(!e.target.closest(".menuWrap"))document.querySelectorAll(".menu.open").forEach(x=>x.classList.remove("open"));
   let a=e.target.closest("[data-applied]");
   if(a){if(confirm("Mark this application as Applied?")){await fetch("/api/manual-links/"+encodeURIComponent(a.dataset.applied)+"/confirm-submitted",{method:"POST"});await load()}return}
+  let pasteFull=e.target.closest("[data-paste-full]");
+  if(pasteFull){
+    let description=prompt("Paste the complete job description from this exact employer posting, including responsibilities and qualifications.");
+    if(description&&description.trim()){
+      try{let response=await fetch("/api/manual-links/"+encodeURIComponent(pasteFull.dataset.pasteFull)+"/full-jd",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({description})});
+        let payload=await response.json();if(!response.ok)throw new Error(payload.detail||"Could not queue resume");await load();
+      }catch(err){alert(err.message)}
+    }
+    return;
+  }
   let retry=e.target.closest("[data-retry]");
   if(retry){
     retry.disabled=true;retry.textContent="Retrying…";
@@ -1592,3 +1655,4 @@ load();setInterval(load,3000);
 @router.get("/manual-links", response_class=HTMLResponse)
 def manual_page():
     return HTMLResponse(MANUAL_PAGE)
+
