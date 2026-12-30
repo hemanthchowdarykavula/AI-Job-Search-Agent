@@ -7,7 +7,7 @@ from urllib import request,parse
 from app.config import load_profile
 from app.eligibility import two_category_filter
 from app.filters import passes_hard_filters
-from app.ats_resolver import resolve_original_ats
+from app.ats_resolver import resolve_original_ats, same_posting_route
 from app.sources.workday import job_detail_is_live
 from app.discovery import ALL_ATS_PROVIDERS
 from app.company_domain_resolver import resolve_company
@@ -25,6 +25,9 @@ from urllib.error import HTTPError, URLError
 MIN_COMPLETE_JD_CHARS=1200
 MIN_JD_SIGNAL_SCORE=3
 MIN_USABLE_JD_CHARS=250
+# An unusually large unstructured payload is a page shell, not a verified JD.
+# Never truncate: select a scoped posting source or hold the record instead.
+MAX_JD_CHARS=50000
 DICE_BOILERPLATE_MARKERS=("Search all similar jobs","Jobs Directory","Career Advice","Employers and Recruiters","Get the Dice app","Copyright ©","Apply Now To see how well you match")
 AGGREGATOR_HOSTS=("dice.com","indeed.com","linkedin.com","ziprecruiter.com","monster.com","adzuna.com","glassdoor.com","simplyhired.com","careerbuilder.com","hiringcafe.com","himalayas.app","welcometothejungle.com")
 JOB_BOARD_SOURCES={"dice","ziprecruiter","indeed","linkedin","monster","adzuna","glassdoor","simplyhired","careerbuilder","hiringcafe","himalayas","welcome_to_the_jungle","yc_jobs","wellfound","builtin"}
@@ -32,28 +35,37 @@ JOB_BOARD_SOURCES={"dice","ziprecruiter","indeed","linkedin","monster","adzuna",
 def _is_aggregator_url(url):
     host=(parse.urlsplit(url or "").netloc or "").lower()
     return any(host==name or host.endswith("."+name) for name in AGGREGATOR_HOSTS)
-JD_SECTION_SIGNALS=("responsibilities","requirements","qualifications","what you'll do","what you will do","skills","experience","preferred","minimum qualifications","basic qualifications")
+JD_SECTION_SIGNALS=("responsibilities","requirements","qualifications","what you'll do","what you will do","skills","experience","preferred","minimum qualifications","basic qualifications","what you'll bring","what you will bring","what we are looking for","what we're looking for","we'd love to hear from","you will","your role","what you bring","who you are")
+
+def _jd_payload_plausible(text):
+    value=(text or "").strip()
+    if not value or len(value)>MAX_JD_CHARS:return False
+    # Embedded frontend configuration, serialized JavaScript, and raw HTML
+    # must not be counted as professional requirements.
+    if re.search(r"(?i)(?:window\.__|__NEXT_DATA__|__INITIAL_STATE__|webpackJsonp|webpackChunk|<!doctype|<script\b)",value):return False
+    return True
 
 def _jd_signal_score(text):
-    low=(text or "").lower()
+    low=(text or "").lower().replace("’", "'")
     return sum(1 for s in JD_SECTION_SIGNALS if s in low)
 
 def _looks_like_complete_jd(text,source=""):
     value=(text or "").strip()
-    if len(value)<MIN_COMPLETE_JD_CHARS:return False
+    if len(value)<MIN_COMPLETE_JD_CHARS or not _jd_payload_plausible(value):return False
     if (source or "").lower()=="dice" and sum(m.lower() in value.lower() for m in DICE_BOILERPLATE_MARKERS)>=2:return False
     return _jd_signal_score(value)>=MIN_JD_SIGNAL_SCORE
 
 def _looks_like_usable_jd(text,source=""):
     value=(text or "").strip()
-    if len(value)<MIN_USABLE_JD_CHARS:return False
+    if len(value)<MIN_USABLE_JD_CHARS or not _jd_payload_plausible(value):return False
     if (source or "").lower()=="dice" and sum(m.lower() in value.lower() for m in DICE_BOILERPLATE_MARKERS)>=2:return False
     # Short provider excerpts are allowed for conservative base-resume tailoring
     # when they contain at least one meaningful JD section signal.
     return _jd_signal_score(value)>=1
 
 def _clean_html(text):
-    text=re.sub(r"(?is)<(script|style).*?>.*?</\1>"," ",text or "")
+    text=html.unescape(text or "")
+    text=re.sub(r"(?is)<(script|style|noscript|template)\b[^>]*>.*?</\1\s*>"," ",text)
     text=re.sub(r"(?i)<br\s*/?>|</p>|</li>|</h[1-6]>","\n",text)
     text=re.sub(r"(?s)<[^>]+>"," ",text)
     text=html.unescape(text).replace("\xa0"," ")
@@ -97,8 +109,12 @@ def _jsonld_jobpostings(page):
     """Return schema.org JobPosting nodes for identity-aware employer resolution."""
     found=[]
     for block in re.findall(r"(?is)<script[^>]+type=['\"]application/ld\+json['\"][^>]*>(.*?)</script>",page or ""):
-        try: payload=json.loads(html.unescape(block).strip())
-        except Exception: continue
+        # Most JSON-LD is already valid JSON; unescaping HTML entities before
+        # parsing can corrupt embedded quoted job-description HTML.
+        try: payload=json.loads(block.strip())
+        except (ValueError, TypeError):
+            try: payload=json.loads(html.unescape(block).strip())
+            except (ValueError, TypeError): continue
         stack=payload if isinstance(payload,list) else [payload]
         for item in stack:
             if not isinstance(item,dict):continue
@@ -174,10 +190,17 @@ def _mark_employer_resolution_pending(job):
     except Exception:
         pass
 
-def _jobposting_metadata(page):
+def _select_jobposting(page,url=None):
     nodes=_jsonld_jobpostings(page)
-    if not nodes:return {}
-    node=max(nodes,key=lambda n:len(str(n.get("description") or "")))
+    if len(nodes)==1:return nodes[0]
+    # Multiple postings on a page are never interchangeable.
+    matches=[node for node in nodes if url and same_posting_route(url,node.get("url"))]
+    return matches[0] if len(matches)==1 else {}
+
+
+def _jobposting_metadata(page):
+    node=_select_jobposting(page)
+    if not node:return {}
     org=node.get("hiringOrganization")
     company=(org.get("name") if isinstance(org,dict) else "") or ""
     identifier=node.get("identifier")
@@ -304,14 +327,58 @@ def enrich_authoritative_job_metadata(job):
     return out
 
 
+def _scoped_page_description(page):
+    """Prefer an actual JD container. Strip interactive and navigation content.
+    Use the full page only as a bounded fallback for simple static job pages.
+    """
+    from lxml import html as lxml_html
+    try:
+        root=lxml_html.fromstring(page or "")
+    except (ValueError, TypeError, lxml_html.etree.ParserError):
+        return ""
+    for node in root.xpath("//script|//style|//noscript|//template|//head|//nav|//footer|//header|//aside"):
+        if node.getparent() is not None:
+            node.drop_tree()
+    def plain(node):
+        return _clean_html(lxml_html.tostring(node,encoding="unicode"))
+    # IDs/classes common across ATS and custom employer pages. Prefer the
+    # innermost usable description over an enclosing job/search-results shell.
+    scopes=[]
+    for node in root.xpath("//*[@id or @class or @itemprop or @data-testid]"):
+        key=" ".join(str(node.get(k) or "") for k in ("id","class","itemprop","data-testid")).casefold()
+        compact=re.sub(r"[^a-z0-9]", "",key)
+        if ("jobdescription" in compact or "postingdescription" in compact
+                or "positiondescription" in compact or "paneljd" in compact
+                or node.get("itemprop")=="description"):
+            value=plain(node)
+            if _looks_like_usable_jd(value):
+                scopes.append(value)
+    if scopes:
+        return max(scopes,key=lambda value:(_looks_like_complete_jd(value),_jd_signal_score(value),-len(value)))
+    main=root.xpath("//main|//*[@role='main']")
+    if main:
+        text=plain(main[0])
+        if _jd_payload_plausible(text):return text
+    text=plain(root)
+    return text if _jd_payload_plausible(text) else ""
+
+
 def _best_resolved_description(page,source=""):
-    jsonld=_extract_jsonld_job_description(page)
-    extracted=_extract_dice(page) if (source or "").lower()=="dice" else _clean_html(page)
-    candidates=[x.strip() for x in (jsonld,extracted) if x and x.strip()]
-    if not candidates:return ""
-    # Prefer meaningful JD structure first, then length. This avoids replacing a
-    # clean JSON-LD JobPosting with a much longer navigation-heavy HTML dump.
-    return max(candidates,key=lambda x:(_jd_signal_score(x),len(x)))
+    # Structured posting data outranks page text, regardless of character count.
+    # Do not pick an arbitrary JobPosting from a multi-job search page.
+    nodes=_jsonld_jobpostings(page)
+    structured=_clean_html(str(nodes[0].get("description") or "")) if len(nodes)==1 else ""
+    if _looks_like_complete_jd(structured,source):
+        return structured
+    if len(nodes)>1:
+        return ""
+    extracted=_extract_dice(page) if (source or "").lower()=="dice" else _scoped_page_description(page)
+    if not _jd_payload_plausible(extracted):extracted=""
+    if _looks_like_complete_jd(extracted,source):
+        return extracted
+    if _looks_like_usable_jd(structured,source):
+        return structured
+    return extracted or (structured if _jd_payload_plausible(structured) else "")
 
 def _extract_dice(page):
     plain=_clean_html(page)
@@ -446,7 +513,7 @@ def resolve_full_jd(job):
         if not _looks_like_usable_jd(current, source) and board_url and source != "himalayas":
             page = _fetch_public_page(board_url)
             resolved = _best_resolved_description(page, source)
-            if _looks_like_usable_jd(resolved, source) and len(resolved) > len(current):
+            if _looks_like_usable_jd(resolved, source) and (not _looks_like_usable_jd(current,source) or len(resolved)>len(current)):
                 out["description"] = resolved
         desc = (out.get("description") or "").strip()
         out["description_length"] = len(desc)
@@ -472,7 +539,7 @@ def resolve_full_jd(job):
             job["title"]=recovered_title
             job["title_resolution_source"]="jd_explicit_phrase"
 
-    noisy_payload=len(current)>50000
+    noisy_payload=bool(current) and not _jd_payload_plausible(current)
     needs_canonical=(
         not job.get("metadata_verified")
         and bool((job.get("company_key") or job.get("company")) and job.get("title"))
@@ -554,14 +621,22 @@ def resolve_full_jd(job):
                     out["ats_provider"]=provider
                     out["ats_identifier"]=identifier
                 out["ats_resolution"]="employer_career_page_canonical" if should_resolve_employer else "employer_career_page_fallback"
-        if len(employer_desc)>len(resolved):resolved=employer_desc
-    if len(resolved)>len(current):out["description"]=resolved
+        if _looks_like_usable_jd(employer_desc,source):
+            resolved=employer_desc
+    # A clean description must beat a contaminated payload even if much shorter.
+    if (_looks_like_complete_jd(resolved,source) and not _looks_like_complete_jd(current,source)
+            or _looks_like_usable_jd(resolved,source) and not _looks_like_usable_jd(current,source)
+            or _looks_like_complete_jd(resolved,source) and _looks_like_complete_jd(current,source)
+                and not job.get("metadata_verified") and len(resolved)>len(current)):
+        out["description"]=resolved
+    elif not _jd_payload_plausible(current):
+        out["description"]=""
     final=(out.get("description") or "").strip()
     out["description_length"]=len(final)
     out["description_complete"]=_looks_like_complete_jd(final,source)
     out["description_usable"]=_looks_like_usable_jd(final,source)
     out["jd_signal_score"]=_jd_signal_score(final)
-    out["jd_resolution_source"]="employer_career_page_canonical" if employer_url and should_resolve_employer else ("employer_career_page_fallback" if employer_url else ("jsonld_or_original_ats_public_job_detail_page" if len(resolved)>len(current) else "source_payload"))
+    out["jd_resolution_source"]="employer_career_page_canonical" if employer_url and should_resolve_employer else ("employer_career_page_fallback" if employer_url else ("jsonld_or_original_ats_public_job_detail_page" if out.get("description") == resolved and resolved != current else "source_payload"))
     return out
 
 def finalize_report(report_path,output_path="generated/finalized_jobs.json",hours=24,now=None,since=None):

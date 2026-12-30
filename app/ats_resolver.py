@@ -1,7 +1,8 @@
 from __future__ import annotations
 import re
+import html
 from urllib import request
-from urllib.parse import urljoin, urlsplit, unquote
+from urllib.parse import urljoin, urlsplit, unquote, parse_qs
 import json
 from app.source_registry import detect_ats
 
@@ -72,7 +73,7 @@ def _candidate_links(page,base):
   # state (for example unmatched IPv6 brackets). One bad candidate must not
   # abort resolution for every other job in the production cycle.
   try:
-   u=unquote(urljoin(base,href)).rstrip("),.;")
+   u=unquote(urljoin(base,html.unescape(href))).rstrip("),.;\"")
    urlsplit(u)  # validate bracketed netlocs before downstream provider checks
   except (ValueError, TypeError):
    continue
@@ -108,6 +109,51 @@ def _organization_urls(page,base):
     if isinstance(value,(dict,list)):stack.append(value)
  return list(dict.fromkeys(out))
 
+def branded_eightfold_detail(url,page):
+ """Recognize a branded Eightfold detail page without replacing its job URL."""
+ try:
+  parsed=urlsplit(url or "")
+ except ValueError:return False
+ return bool(re.search(r"/careers/job/\d+(?:[-/]|$)",parsed.path,re.I)
+             and re.search(r"""(?:https?://[^\s"'<>]+\.eightfold\.ai/|powered by\s*eightfold\.ai)""",html.unescape(page or ""),re.I))
+
+def is_careers_landing(url):
+ """A known job-listing/home route is not an exact manual job destination."""
+ try:
+  parsed=urlsplit(html.unescape(url or ""))
+ except ValueError:return True
+ path=parsed.path.lower().rstrip("/")
+ # Some portals use a query parameter instead of a job path.
+ from urllib.parse import parse_qs
+ q=parse_qs(parsed.query.lower())
+ if any(q.get(k) for k in ("pid","jobid","job_id","position_id","positionid","requisitionid","reqid","gh_jid","job","jobreqid")):return False
+ return path in ("","/careers","/jobs","/careerhub","/careers/jobs","/careers/search","/careers/join","/careers/login","/careers/profile","/careers/dashboard")
+
+
+JOB_QUERY_KEYS=("pid","jobid","job_id","position_id","positionid","requisitionid","reqid","gh_jid","job","jobreqid")
+
+def same_posting_route(submitted,canonical):
+ """Match exact routes, ignoring tracking but never ignoring job identifiers."""
+ if not canonical:return False
+ try:
+  a=urlsplit(submitted or ""); b=urlsplit(urljoin(submitted or "",html.unescape(canonical)))
+  if not a.hostname or not b.hostname or is_careers_landing(submitted) or is_careers_landing(b.geturl()):return False
+  if a.hostname.removeprefix("www.")!=b.hostname.removeprefix("www.") or a.path.rstrip("/")!=b.path.rstrip("/"):return False
+  qa={k.lower():v for k,v in parse_qs(a.query).items()}; qb={k.lower():v for k,v in parse_qs(b.query).items()}
+  return all(qa.get(k)==qb.get(k) for k in JOB_QUERY_KEYS if qa.get(k) or qb.get(k))
+ except (TypeError,ValueError):return False
+
+def _posting_ids(url):
+ """Discriminating IDs, not company names or generic career paths."""
+ try:
+  p=urlsplit(url or "")
+  keys={k.lower():v for k,v in parse_qs(p.query).items()}
+  ids={v.lower() for k in JOB_QUERY_KEYS for v in keys.get(k,[]) if v}
+  if re.search(r"/(?:job|jobs|job-details|jobdetail|position|posting)/",p.path,re.I):
+   ids.update(re.findall(r"(?i)(?<![a-z0-9])(?:[a-z]{0,4}\d{5,}|[0-9a-f]{8}-[0-9a-f-]{27,})(?![a-z0-9])",p.path.lower()))
+  return ids
+ except (TypeError,ValueError):return set()
+
 def resolve_original_ats(job):
  """Best-effort resolution from aggregator/detail URL to an employer ATS URL; no LLM and no application action."""
  out=dict(job)
@@ -126,6 +172,9 @@ def resolve_original_ats(job):
   out.update({"original_url":start,"ats_provider":provider,"ats_identifier":identifier,"ats_resolution":"direct"})
   return out
  page=_fetch(start)
+ if branded_eightfold_detail(start,page):
+  out.update({"original_url":start,"ats_provider":"eightfold","ats_identifier":(urlsplit(start).hostname or "").lower(),"ats_resolution":"branded_eightfold_exact_detail"})
+  return out
 
  # Many SuccessFactors tenants are hosted on the employer's branded domain.
  # If the submitted page itself is a job detail and loads SuccessFactors career
@@ -153,6 +202,13 @@ def resolve_original_ats(job):
  links=_candidate_links(page,start)
  candidates=[]
  for link in links:
+  # Do not follow incidental home, search, login or talent-network links
+  # when resolving the user's submitted employer detail page.
+  if job.get("manual_link"):
+   if is_careers_landing(link):continue
+   # For a specific direct employer job, related-job anchors are not redirects.
+   # Only follow a separately exposed ATS detail with the same position ID.
+   if not _is_aggregator_url(start) and _posting_ids(start) and not (_posting_ids(start)&_posting_ids(link)):continue
   provider,identifier=detect_ats(link)
   if provider:candidates.append((0 if _same_company_hint(job,link) else 1,link,provider,identifier))
  for _,link,provider,identifier in sorted(candidates,key=lambda x:x[0]):
@@ -160,3 +216,4 @@ def resolve_original_ats(job):
   return out
  out["ats_resolution"]="unresolved"
  return out
+
