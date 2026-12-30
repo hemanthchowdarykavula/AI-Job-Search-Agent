@@ -1169,17 +1169,22 @@ def revision_feedback(audit, previous_payload=None, error=None, *, source_plan=N
                 if r.get("ats_match")!="full" or r.get("evidence_fit")!="full"]
 
     ranked = gaps(audit)
+    rejected = audit.get("passed") is False or bool(audit.get("unsupported_claims"))
+    # A rejected draft is diagnostic material, never a protected revision base.
+    # Locking its sentences can force a factual violation into every retry.
+    protected = [] if rejected else audit.get("requirement_matrix",[])
     actionable = [r for r in ranked if (r.get("source_opportunity") or {}).get("availability") in ("full","partial")]
     recheck = [r for r in ranked if (r.get("source_opportunity") or {}).get("availability") not in ("full","partial")]
     return {
-        "matrix_revision":True,
+        "matrix_revision":True, "previous_draft_rejected":rejected,
         "actionable_supported_gaps":actionable, "recheck_previously_unmatched_gaps":recheck, "previous_ats_score":audit.get("internal_ats_score"),
         "previous_job_fit":audit.get("recruiter_fit_score"),
         "missing_or_partial_requirements":audit.get("missing_jd_keywords", []),
         "experience_evidence_gaps":audit.get("experience_depth_gaps", []),
         "unsupported_claims_to_remove":audit.get("unsupported_claims", []),
+        "latest_rejected_claims_to_avoid":(last_audit or {}).get("unsupported_claims", []),
         "quality_diagnostics":{k:audit.get(k) for k in ("repeated_phrases","repeated_opening_verbs","human_quality_score","content_density_violations","writing_quality_matrix","writing_issues")},
-        "best_previous_draft":previous_payload, "validation_feedback":error,
+        "best_previous_draft":None if rejected else previous_payload, "validation_feedback":error,
         "target_ats":TARGET,"target_job_fit":TARGET,
         "best_draft_gaps_ranked":gaps(audit),
         "best_draft_requirement_review":requirement_review_report(audit,source_plan),
@@ -1188,11 +1193,11 @@ def revision_feedback(audit, previous_payload=None, error=None, *, source_plan=N
         "most_recent_draft_gaps_ranked":gaps(last_audit or {}),
         "most_recent_draft":last_payload if last_payload != previous_payload else None,
         "prior_attempts":history or [],
-        "preserve_full_evidence":[r["id"] for r in audit.get("requirement_matrix",[])
+        "preserve_full_evidence":[r["id"] for r in protected
                                   if r.get("ats_match")=="full" and r.get("evidence_fit")=="full"],
-        "preserve_strong_ats":[r["id"] for r in audit.get("requirement_matrix",[]) if r.get("ats_match")=="full"],
-        "preserve_strong_fit":[r["id"] for r in audit.get("requirement_matrix",[]) if r.get("evidence_fit")=="full"],
-        "protected_match_anchors":strong_match_anchors(audit, previous_payload),
+        "preserve_strong_ats":[r["id"] for r in protected if r.get("ats_match")=="full"],
+        "preserve_strong_fit":[r["id"] for r in protected if r.get("evidence_fit")=="full"],
+        "protected_match_anchors":[] if rejected else strong_match_anchors(audit, previous_payload),
         "latest_strong_match_regressions":strong_match_regressions(audit,last_audit) if last_audit else [],
         "retry_instruction":"Make a genuinely different, gap-targeted rewrite. Before writing, compare the complete best and most recent requirement review reports and the pre-writing source plan. Preserve each full ATS match and each full fit match independently, including when the other dimension is partial. Retain the literal protected anchors in their own section and employer, and keep complete protected full-fit project bullets unchanged. Address each actionable_supported_gaps entry explicitly: preserve strong content, map the missing or partially matched component to the best appropriate real source bullet or skill, and improve its clearly searchable wording and project context. Address every supported missing or partial criterion, highest weights first. Reconsider every recheck_previously_unmatched_gaps entry against the complete baseline, not just the former planner's citation; a candidate-declared technical skill needs no specific employer bullet to appear in Technical Skills. Keep stated proficiency and do not infer a professional project or years. A missing relevant requirement is a real gap, not a not-applicable item. Do not treat non-resume logistics as missing or insert them into the resume. Do not repeat a previous draft. Improve the weakest matrix criteria using only documented candidate evidence. Translate actual project duties into exact natural JD wording whenever accurate. Resolve every concrete writing issue, even when its requirement already scores full; preserve the original substantive evidence and metrics. Remove unsupported claims. Preserve valid existing matches. Use concise, specific domain-correct project narratives showing the action, technology, data, business purpose and actual outcome. Neither keyword stuffing nor fabricated experience is permitted.",
     }
