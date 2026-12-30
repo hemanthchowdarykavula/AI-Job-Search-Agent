@@ -288,8 +288,7 @@ projects only. Each bullet should read as a concrete senior engineer's real cont
 action + technical method + data/system + business purpose or documented outcome, naturally
 written and concise. Never insert healthcare/retail context in Fidelity or cross-domain
 claims in Cigna/Target. Retain original employer cloud/work evidence; do not switch cloud
-to match a JD if the source does not establish that cloud for that role. A listed skill may
-remain a skill without invented work experience. Supplemental general productivity skills
+to match a JD if the source does not establish that cloud for that role. A candidate-declared skill may and should be explicitly listed in Technical Skills when relevant to the JD, without requiring a matching employer bullet. Preserve the source category and any Basic, training or familiarity qualifier; do not create invented work experience. Supplemental general productivity skills
 must only be presented as general skills/familiarity, never as employer-specific claims. Prefer a genuine related accomplishment
 over a falsely exact match. Do not add quantified results absent the master. Preserve fixed
 history, exact bullet counts, natural varied verbs and compact two-page layout. Review
@@ -305,7 +304,7 @@ and measurable outcomes when relevant. Every employer bullet must describe a dif
 achievement; do not repeat a project point after rewriting another bullet. Use one modeling term for synonymous SCD entries. Consolidate cloud platforms and services into one category per vendor, streaming into Big Data & Data Processing, ETL/orchestration into Data Integration & Orchestration, and validation into Data Quality & Governance. Avoid near-duplicate or one-item category fragments. List only specific useful cloud services where the platform name is already in the category. Preserve chronological role order and two pages.
 TARGET FIRST DRAFT: 95% ATS and 95% evidence-backed job fit wherever the verified history
 supports it. Before writing, study every scored requirement against the full job description and
-complete master resume. Use the pre-writing opportunity plan to target every full or partial documented match, if available, as additional guidance rather than a replacement for reading the whole JD and candidate baseline. Do not mistake adjacent evidence for full qualification. Plan where each relevant competency appears in summary, skills,
+complete master resume. Use the pre-writing opportunity plan to target every full or partial documented match, if available, as additional guidance rather than a replacement for reading the whole JD and candidate baseline. A missing planner row is not a prohibition: check the full baseline for a relevant declared skill or genuinely transferable documented duty before leaving it out. Do not mistake adjacent evidence for full qualification. Plan where each relevant competency appears in summary, skills,
 or a specific employer bullet. Keep JD-relevant confirmed metrics (including scale, validation
 counts and performance gains) when the source gives them; do not drop evidence for vague phrasing.
 CRITICAL METRIC CONTRACT: retain a master bullet containing any quantified achievement
@@ -1332,6 +1331,7 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
             "or resolve specific actionable writing issues while preserving the underlying verified evidence. "
             "Never add/delete/reorder bullets, alter fixed history, or rewrite unrelated strong bullets. Keep each protected_match_anchors quote within its original section and employer, including the complete original bullet when preserve_full_bullet is true. Improve unprotected relevant bullets, summary and skill groups for actionable_supported_gaps. "
             "Preserve every full match; use actual project context, not keywords alone. "
+            "Recheck all recheck_previously_unmatched_gaps against the full master rather than ignoring them. A candidate-declared skill can go in Technical Skills without employer-specific corroboration. "
             "Use only verified master evidence. Return only the patch object."
         )
         instructions += patch_rule
@@ -1347,6 +1347,14 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
             raw = quality.restore_verified_skills(raw,coverage_plan["quality_matrix"],
                 quality.master_for_job(job,load_master_resume()))
         normalized = _normalize_generated_resume(raw, job, matrix_mode=True)
+        # Rendering normalization can trim categories; enforce declared-skill
+        # coverage again before ordering. Regroup to canonical headings.
+        master=quality.master_for_job(job,load_master_resume())
+        if isinstance(normalized.get("skills"),dict):
+            restored=quality.restore_verified_skills(normalized,coverage_plan["quality_matrix"],master)
+            if restored["skills"] != normalized["skills"]:
+                restored["skills"]=_compact_matrix_skills(_regroup_matrix_skills(restored["skills"],master.get("skills",{})))
+            normalized=restored
         return quality.prioritize_payload(normalized,coverage_plan["quality_matrix"],
                                           coverage_plan.get("prewrite_source_opportunities",[]))
 

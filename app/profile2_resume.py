@@ -102,7 +102,12 @@ SKILL_EXPANSIONS = {
 def _match_term(text, term):
     if _contains(text, term):
         return True
-    return any(_contains(text, variant) for variant in EXACT_EQUIVALENTS.get(term, ()))
+    if any(_contains(text, variant) for variant in EXACT_EQUIVALENTS.get(term, ())):
+        return True
+    # Keep exact tool-equivalence recognition consistent with the primary
+    # manual-link matrix: a declared skill does not need employer-specific proof.
+    from app.resume_quality_matrix import group_match
+    return group_match([term],text)
 
 def _groups(plan):
     return plan.get("audit_groups") or [
@@ -702,3 +707,4 @@ def prepare_profile2_resume(raw, artifact_dir, *, use_llm=True):
             "ats_audit":audit,"artifact_validation":best["validation"],
             "resume_tailoring_policy":{**plan["profile_tailoring_policy"],"profile":"profile2","pipeline":"shared_production",
                                        "target":PROFILE2_TARGET,"job_fit_target":PROFILE2_TARGET}}
+

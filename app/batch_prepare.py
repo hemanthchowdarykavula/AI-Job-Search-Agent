@@ -258,8 +258,8 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
         except Exception as exc:
             # The independent PDF audit remains authoritative. A secondary
             # revision-planning API error must not discard a valid first draft.
-            source_plan = []
-            print(f"FULL JD MATRIX | revision planner unavailable: {type(exc).__name__} | using independent review",flush=True)
+            source_plan = matrix_quality.recover_declared_skill_opportunities(current_matrix,[],master)
+            print(f"FULL JD MATRIX | revision planner unavailable: {type(exc).__name__} | recovered declared-skill opportunities={len(source_plan)} | using independent review",flush=True)
 
     def review(candidate, current_matrix):
         candidate["audit"] = None

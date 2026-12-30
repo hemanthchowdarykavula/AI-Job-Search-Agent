@@ -10,7 +10,7 @@ import re
 import unicodedata
 from pathlib import Path
 
-VERSION = "full_jd_evidence_v5"
+VERSION = "full_jd_evidence_v6"
 TARGET = 95
 MAX_ATTEMPTS = 3
 MAX_REVIEW_ATTEMPTS = 3
@@ -193,7 +193,22 @@ def required_literal_groups(req):
                      (grounded(term,example) and not grounded(term,before+" "+trailing))]
         if group:
             groups.append(group)
-    return groups
+    # The extractor can incorrectly split explicit alternatives into AND
+    # groups. Repair only unambiguous literal alternatives, not arbitrary
+    # slashes (CI/CD is a composite, for example).
+    merged=[]
+    for group in groups:
+        match=next((other for other in merged if any(
+            a!=b and (
+                re.search(r"(?<!\w)"+re.escape(norm(a))+r"\s+or\s+"+re.escape(norm(b))+r"(?!\w)",quote)
+                or re.search(r"(?<!\w)"+re.escape(norm(b))+r"\s+or\s+"+re.escape(norm(a))+r"(?!\w)",quote)
+                or ({norm(a),norm(b)}=={"etl","elt"} and re.search(r"\b(?:etl\s*/\s*elt|elt\s*/\s*etl)\b",quote))
+            ) for a in other for b in group)),None)
+        if match is not None:
+            match.extend(term for term in group if term not in match)
+        else:
+            merged.append(list(group))
+    return merged
 
 
 def fold_example_requirements(rows, jd, parents=None):
@@ -374,7 +389,7 @@ Do not claim work that is not stated or reasonably entailed; a skills list is no
 work. Assign the strongest appropriate employer domain (financial, healthcare, or retail) and give
 a concise natural wording strategy that translates the documented achievement into JD language
 without adding any new facts, tools, metrics, employers or responsibilities. For missing evidence
-leave source_quote and employer empty, and describe what cannot be supported. Prioritize required
+leave source_quote and employer empty, and describe what cannot be supported. A technical skill directly listed in the candidate's skills is sufficient for the skills component even if no employer bullet mentions it; mark that component partial for a hands-on experience criterion rather than missing. Prioritize required
 skills and core duties. The writer should cover every defensible criterion on the first try, with
 specific project bullets rather than isolated keyword lists. Identify the highest-value achievement for
 each supported duty; retain the original action, method, business problem and documented result.
@@ -402,9 +417,16 @@ def plan_source_evidence(job, matrix, master):
             if grade not in GRADES:
                 raise ValueError("Invalid source opportunity grade")
             if grade != "missing" and not grounded(quote,source):
-                raise ValueError("Source opportunity must cite literal master evidence for "+req["id"])
+                # A planner's transcription error is advisory, not a gate that
+                # discards every other requirement. Recover declared skills below
+                # and reconsider the actual source on later attempts.
+                grade = "missing"
             if req["type"] == "experience" and grade == "full" and not grounded(quote,roles.get(employer,"")):
-                raise ValueError("Full experience opportunity must cite same-employer master bullet for "+req["id"])
+                grade = "partial"
+                # The original reference remains true, but its proposed employer
+                # was wrong. Never assign that experience to the wrong company.
+                employer = ""
+                row = {**row,"wording_strategy":"Recheck the original task in its real employer context or list the documented general skill; do not transfer the task between employers."}
             groups = required_literal_groups(req)
             if grade != "missing" and groups:
                 evidence = roles.get(employer,"") if req["type"]=="experience" and grade=="full" else source
@@ -416,7 +438,7 @@ def plan_source_evidence(job, matrix, master):
                             "employer":str(employer or "") if grade!="missing" else "",
                             "wording_strategy":str(row.get("wording_strategy") or "")[:500] if grade!="missing"
                             else "No verified match; do not invent evidence."})
-        return planned
+        return recover_declared_skill_opportunities(matrix,planned,master)
     return _review_call(job,"prewrite_evidence_plan",SOURCE_PLAN_INSTRUCTIONS,
         {"complete_job_description":job.description,"job_title":job.title,
          "requirement_matrix":matrix,"verified_master_evidence":source,
@@ -438,13 +460,20 @@ TECH_EQUIVALENTS = (
     ("Apache Spark","Spark"), ("Apache Kafka","Kafka"),
     ("Amazon S3","S3"), ("Amazon EMR","EMR"), ("Amazon Redshift","Redshift"),
     ("AWS Glue","Glue"), ("AWS Lambda","Lambda"), ("AWS Kinesis","Amazon Kinesis","Kinesis"),
-    ("Azure Data Factory","ADF"), ("Azure Data Lake Storage Gen2","ADLS Gen2","ADLS"),
+    ("Azure Data Lake Storage Gen2","ADLS Gen2","ADLS"),
     ("Azure Synapse Analytics","Azure Synapse","Synapse Analytics"),
     ("Azure Event Hubs","Azure Event Hub","Event Hubs","Event Hub"),
     ("Google Cloud Platform","Google Cloud","GCP"), ("Kubernetes","K8s"),
     ("CI/CD","continuous integration and continuous delivery","continuous integration and continuous deployment"),
     ("REST API","REST APIs","RESTful APIs","RESTful API"),
-    ("extract transform load","ETL"), ("slowly changing dimensions","SCD"),
+    ("extract transform load","extract, transform, load","ETL"),
+    ("extract load transform","extract, load, transform","ELT"),
+    ("slowly changing dimensions","SCD"),
+    ("Amazon Web Services","AWS"), ("Microsoft Azure","Azure"),
+    ("Apache Airflow","Airflow"), ("Apache Hadoop","Hadoop"),
+    ("Apache Hive","Hive"), ("Git version control","Git"),
+    ("Spark Structured Streaming","Structured Streaming"),
+    ("Azure Data Factory","ADF","Data Factory"),
     ("large language models","LLMs","LLM"),
     ("retrieval-augmented generation","RAG"),
 )
@@ -462,6 +491,61 @@ def searchable_group_evidence(group, document, source):
     """
     return next((term for term in group if group_match([term],document)
                  and group_match([term],source)),None)
+
+
+def relevant_declared_skills(req, master):
+    """Select real self-reported skills, independently of the planner's grade.
+
+    A JD may have a named technology embedded in a semantic requirement instead
+    of a keyword group. The actual skill list is enough to include that tool
+    in Technical Skills: no individual employer bullet is required.
+    Preserve the stated proficiency/qualifier, avoid short ambiguous tokens,
+    and never match a JD-only tool or treat alternatives as mandatory.
+    """
+    if req.get("type") not in ("skill","experience"):
+        return []
+    skills=[(category,str(value)) for category,values in (master.get("skills") or {}).items()
+            for value in values if str(value).strip()]
+    groups=required_literal_groups(req)
+    if groups:
+        hits=[]
+        for group in groups:
+            match=next(((category,skill) for category,skill in skills if group_match(group,skill)),None)
+            if match and match not in hits:
+                hits.append(match)
+        return hits
+    quote=req.get("jd_quote") or ""
+    matches=[]
+    for category,skill in skills:
+        # Compare the named skill or an exact alias, not broad word overlap.
+        # Keep training/basic qualifiers attached to the actual displayed value.
+        name=re.sub(r"\s*\((?:basic|beginner|familiarity|training|coursework)\)\s*$","",skill,flags=re.I).strip()
+        if len(norm(name))>=3 and norm(name) not in {"go","sas","api","ai","ml","bi"} and group_match([name],quote):
+            matches.append((category,skill))
+    return matches
+
+
+def recover_declared_skill_opportunities(matrix, plan, master):
+    """A missing planner citation cannot erase a skill already declared by
+    the candidate. Recover only the supported skills component, never assume
+    hands-on project duties or years of experience.
+    """
+    opportunities={r["id"]:r for r in plan}
+    result=[]
+    for req in matrix:
+        prior=opportunities.get(req["id"])
+        matches=relevant_declared_skills(req,master)
+        if (not prior or prior.get("availability")=="missing") and matches:
+            category,value=matches[0]
+            row=dict(prior or {},id=req["id"],label=req["label"],priority=req["priority"],
+                availability="partial",source_quote=value,employer="",
+                wording_strategy="Include the candidate-declared skill under its original Technical Skills category; do not require a specific employer bullet or infer project usage.",
+                recovery_source="declared_technical_skills",
+                recovered_skills=[{"category":k,"value":v} for k,v in matches])
+            result.append(row)
+        elif prior:
+            result.append(prior)
+    return result
 
 
 def _relevance(text, matrix, opportunities=None, company=None):
@@ -511,8 +595,7 @@ def candidate_source_shortlist(matrix, master):
                 candidates.append((relevance,company,bullet))
         citations=[{"company":company,"source_bullet":bullet}
                    for _,company,bullet in sorted(candidates,key=lambda x:-x[0])[:3]]
-        matched=[{"category":category,"skill":value} for category,value in skills
-                 if groups and any(group_match(g,value) for g in groups)]
+        matched=[{"category":category,"skill":value} for category,value in relevant_declared_skills(req,master)]
         result.append({"id":req["id"],"likely_source_bullets":citations,
                        "literal_skill_candidates":matched[:8]})
     return result
@@ -552,18 +635,15 @@ def restore_verified_skills(payload, matrix, master):
         if not grounded(value.split(" (")[0],summary_skills):
             skills.setdefault(category,[]).append(value)
     for req in sorted(matrix, key=lambda r: -r["weight"]):
-        if req["type"] not in ("skill", "experience"):
-            continue
-        for group in required_literal_groups(req):
-            text = "\n".join([str(out.get("summary","")), *[str(x) for x in skills.values()],
-                *[str(x.get("bullets",[])) for x in out.get("experience", [])]])
-            if group_match(group, text):
+        groups=required_literal_groups(req)
+        for category,item in relevant_declared_skills(req,master):
+            # A valid, already-present alternative satisfies a group. Skills
+            # must stand on their own without requiring an employer bullet.
+            item_groups=[g for g in groups if group_match(g,item)] or [[item]]
+            existing=[v for values in skills.values() for v in values]
+            if any(group_match(g,v) for g in item_groups for v in existing):
                 continue
-            match = next(((category,item) for category,items in (master.get("skills") or {}).items()
-                          for item in items if group_match(group,item)),None)
-            if match:
-                category,item = match
-                skills.setdefault(category,[]).append(item)
+            skills.setdefault(category,[]).append(item)
     return out
 
 
@@ -1090,9 +1170,10 @@ def revision_feedback(audit, previous_payload=None, error=None, *, source_plan=N
 
     ranked = gaps(audit)
     actionable = [r for r in ranked if (r.get("source_opportunity") or {}).get("availability") in ("full","partial")]
+    recheck = [r for r in ranked if (r.get("source_opportunity") or {}).get("availability") not in ("full","partial")]
     return {
         "matrix_revision":True,
-        "actionable_supported_gaps":actionable, "previous_ats_score":audit.get("internal_ats_score"),
+        "actionable_supported_gaps":actionable, "recheck_previously_unmatched_gaps":recheck, "previous_ats_score":audit.get("internal_ats_score"),
         "previous_job_fit":audit.get("recruiter_fit_score"),
         "missing_or_partial_requirements":audit.get("missing_jd_keywords", []),
         "experience_evidence_gaps":audit.get("experience_depth_gaps", []),
@@ -1113,5 +1194,5 @@ def revision_feedback(audit, previous_payload=None, error=None, *, source_plan=N
         "preserve_strong_fit":[r["id"] for r in audit.get("requirement_matrix",[]) if r.get("evidence_fit")=="full"],
         "protected_match_anchors":strong_match_anchors(audit, previous_payload),
         "latest_strong_match_regressions":strong_match_regressions(audit,last_audit) if last_audit else [],
-        "retry_instruction":"Make a genuinely different, gap-targeted rewrite. Before writing, compare the complete best and most recent requirement review reports and the pre-writing source plan. Preserve each full ATS match and each full fit match independently, including when the other dimension is partial. Retain the literal protected anchors in their own section and employer, and keep complete protected full-fit project bullets unchanged. Address each actionable_supported_gaps entry explicitly: preserve strong content, map the missing or partially matched component to the best appropriate real source bullet or skill, and improve its clearly searchable wording and project context. Address every supported missing or partial criterion, highest weights first. A missing relevant requirement is a real gap, not a not-applicable item. Do not treat non-resume logistics as missing or insert them into the resume. Do not repeat a previous draft. Improve the weakest matrix criteria using only documented candidate evidence. Translate actual project duties into exact natural JD wording whenever accurate. Resolve every concrete writing issue, even when its requirement already scores full; preserve the original substantive evidence and metrics. Remove unsupported claims. Preserve valid existing matches. Use concise, specific domain-correct project narratives showing the action, technology, data, business purpose and actual outcome. Neither keyword stuffing nor fabricated experience is permitted.",
+        "retry_instruction":"Make a genuinely different, gap-targeted rewrite. Before writing, compare the complete best and most recent requirement review reports and the pre-writing source plan. Preserve each full ATS match and each full fit match independently, including when the other dimension is partial. Retain the literal protected anchors in their own section and employer, and keep complete protected full-fit project bullets unchanged. Address each actionable_supported_gaps entry explicitly: preserve strong content, map the missing or partially matched component to the best appropriate real source bullet or skill, and improve its clearly searchable wording and project context. Address every supported missing or partial criterion, highest weights first. Reconsider every recheck_previously_unmatched_gaps entry against the complete baseline, not just the former planner's citation; a candidate-declared technical skill needs no specific employer bullet to appear in Technical Skills. Keep stated proficiency and do not infer a professional project or years. A missing relevant requirement is a real gap, not a not-applicable item. Do not treat non-resume logistics as missing or insert them into the resume. Do not repeat a previous draft. Improve the weakest matrix criteria using only documented candidate evidence. Translate actual project duties into exact natural JD wording whenever accurate. Resolve every concrete writing issue, even when its requirement already scores full; preserve the original substantive evidence and metrics. Remove unsupported claims. Preserve valid existing matches. Use concise, specific domain-correct project narratives showing the action, technology, data, business purpose and actual outcome. Neither keyword stuffing nor fabricated experience is permitted.",
     }

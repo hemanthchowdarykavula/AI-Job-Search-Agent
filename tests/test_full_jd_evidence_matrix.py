@@ -329,7 +329,7 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("ChatGPT",str(result["skills"]))
         self.assertEqual(result["experience"],base["experience"])
 
-    def test_prewrite_opportunity_requires_verified_evidence(self):
+    def test_prewrite_opportunity_downgrades_misattributed_evidence(self):
         from app import llm_resume_writer as writer
         job=SimpleNamespace(title="Engineer",description=JD)
         base={"skills":{"Skills":["Python","Power BI"]},"experience":[{
@@ -344,8 +344,10 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual([r["availability"] for r in plan],["full","missing","full","full"])
         rows[2]["employer"]="Not Finance"
         with patch.object(writer,"generate_with_llm",side_effect=lambda j,profile_contract:profile_contract["validate"]({"opportunities":rows})):
-            with self.assertRaisesRegex(ValueError,"same-employer"):
-                m.plan_source_evidence(job,MATRIX,base)
+            repaired=m.plan_source_evidence(job,MATRIX,base)
+        self.assertEqual(repaired[2]["availability"],"partial")
+        self.assertEqual(repaired[2]["employer"],"")
+        self.assertEqual(repaired[0]["availability"],"full")
 
     def test_feedback_includes_both_draft_gaps_and_source_opportunity(self):
         a=self.grade(findings())
@@ -500,7 +502,9 @@ class OptimizationTests(unittest.TestCase):
             events=[]
             def generate(*args,**kwargs):
                 events.append("writer")
-                self.assertEqual(kwargs["coverage_plan"]["prewrite_source_opportunities"],[])
+                opportunities=kwargs["coverage_plan"]["prewrite_source_opportunities"]
+                self.assertIn("R01",{row["id"] for row in opportunities})
+                self.assertNotIn("R02",{row["id"] for row in opportunities})
                 return {"v":len(events)}
             def plan(*args):
                 events.append("planner")
