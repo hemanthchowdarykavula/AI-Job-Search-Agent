@@ -218,10 +218,13 @@ Return valid JSON only using this schema:
 
 CACHE_DIR = Path(os.getenv("RESUME_LLM_CACHE_DIR", str(Path("generated") / "llm_resume_cache")))
 USAGE_LOG_PATH = Path(os.getenv("RESUME_LLM_USAGE_LOG", str(Path("generated") / "llm_resume_usage.jsonl")))
-DEFAULT_MODEL = "gpt-6.1-sol"
-DEFAULT_SERVICE_TIER = "flex"
-DEFAULT_REASONING_EFFORT = "medium"
-DEFAULT_MAX_OUTPUT_TOKENS = 8000
+DEFAULT_MODEL = "gpt-6.3-astra"
+DEFAULT_SERVICE_TIER = "default"
+DEFAULT_REASONING_EFFORT = "xhigh"
+DEFAULT_MAX_OUTPUT_TOKENS = 24000
+# Fall back only when the account explicitly lacks access to the requested flagship.
+MODEL_FALLBACKS = {"gpt-6.3-astra": ("gpt-6.2-astra", "gpt-6.1-sol"),
+                   "gpt-6.2-astra": ("gpt-6.1-sol",)}
 
 
 def _fixed_facts_for_prompt() -> dict:
@@ -261,6 +264,17 @@ def _sanitize_audit_feedback(audit_feedback):
         "page_count",
     }
     safe = {key: value for key, value in audit_feedback.items() if key not in blocked}
+    if safe.get("matrix_revision"):
+        # The same findings were previously replicated in up to five lists plus
+        # every historical report. Keep one prioritized action queue and the
+        # latest review, with concise prior scores; retain exact protected anchors.
+        safe.pop("best_draft_gaps_ranked", None)
+        safe.pop("most_recent_draft_gaps_ranked", None)
+        safe.pop("missing_or_partial_requirements", None)
+        safe["prior_attempts"] = [{k: v for k, v in row.items() if k != "requirement_review"}
+                                  for row in safe.get("prior_attempts", [])]
+        if safe.get("most_recent_draft_requirement_review") == safe.get("best_draft_requirement_review"):
+            safe.pop("most_recent_draft_requirement_review", None)
     safe["retry_instruction"] = audit_feedback.get("retry_instruction") or (
         "Correct only factual, historical-credibility, cloud, or structural issues. Keep Fidelity JD-adaptive; "
         "keep Cigna Azure/master-backed and Target AWS/master-backed; never put AI-era technologies in Cigna or Target."
@@ -353,6 +367,8 @@ def _matrix_revision_strategy(attempt, audit_feedback):
         return "first_pass"
     feedback = audit_feedback or {}
     previous = feedback.get("best_previous_draft")
+    if feedback.get("previous_draft_rejected"):
+        return "full_rewrite"
     if not isinstance(previous, dict) or not previous.get("experience") or not previous.get("skills"):
         return "full_rewrite"
     # Production feedback carries separate strong-match sets from the actual
@@ -1141,6 +1157,9 @@ def _response_request_body(model: str, prompt: dict, service_tier: str | None = 
     reasoning_effort = os.getenv("RESUME_LLM_REASONING_EFFORT", DEFAULT_REASONING_EFFORT)
     service_tier = service_tier or os.getenv("RESUME_LLM_SERVICE_TIER", DEFAULT_SERVICE_TIER)
     max_output_tokens = int(os.getenv("RESUME_LLM_MAX_OUTPUT_TOKENS", str(DEFAULT_MAX_OUTPUT_TOKENS)))
+    # The older, verified fallback does not need the flagship's highest effort.
+    if model == "gpt-6.1-sol" and reasoning_effort in {"xhigh", "max"}:
+        reasoning_effort = "high"
     return json.dumps(
         {
             "model": model,
@@ -1168,7 +1187,7 @@ def _log_response_usage(payload: dict, *, model: str, cache_key: str, request_ki
     record = {
         "model": model,
         "service_tier": payload.get("service_tier") or os.getenv("RESUME_LLM_SERVICE_TIER", DEFAULT_SERVICE_TIER),
-        "reasoning_effort": os.getenv("RESUME_LLM_REASONING_EFFORT", DEFAULT_REASONING_EFFORT),
+        "reasoning_effort": ("high" if model == "gpt-6.1-sol" and os.getenv("RESUME_LLM_REASONING_EFFORT", DEFAULT_REASONING_EFFORT) in {"xhigh", "max"} else os.getenv("RESUME_LLM_REASONING_EFFORT", DEFAULT_REASONING_EFFORT)),
         "request_kind": request_kind,
         "cache_key": cache_key[:12],
         "input_tokens": usage.get("input_tokens"),
@@ -1203,7 +1222,35 @@ def _flex_unavailable(code: int, detail: str, attempted_tier: str) -> bool:
     )
 
 
+class _ModelUnavailable(RuntimeError):
+    pass
+
+
+def _unavailable_model(code, detail):
+    try:
+        info = json.loads(detail).get("error", {})
+    except (ValueError, TypeError, AttributeError):
+        return False
+    return code in (400, 403, 404) and info.get("code") in {"model_not_found", "model_not_available", "model_access_denied"}
+
+
 def _call_responses_api(endpoint: str, key: str, model: str, prompt: dict, *, cache_key: str, request_kind: str, instructions: str | None = None) -> dict:
+    models = (model, *MODEL_FALLBACKS.get(model, ()))
+    for index, candidate in enumerate(models):
+        try:
+            result = _call_one_model(endpoint, key, candidate, prompt, cache_key=cache_key,
+                                     request_kind=request_kind, instructions=instructions)
+            if index:
+                result["_resume_model_fallback"] = candidate
+            return result
+        except _ModelUnavailable:
+            if index == len(models)-1:
+                raise
+            print(f"Resume LLM | {candidate} unavailable for this account; trying {models[index+1]}", flush=True)
+    raise RuntimeError("No configured resume model available")
+
+
+def _call_one_model(endpoint: str, key: str, model: str, prompt: dict, *, cache_key: str, request_kind: str, instructions: str | None = None) -> dict:
     preferred_tier = os.getenv("RESUME_LLM_SERVICE_TIER", DEFAULT_SERVICE_TIER)
     tiers = [preferred_tier]
     if preferred_tier == "flex":
@@ -1218,7 +1265,7 @@ def _call_responses_api(endpoint: str, key: str, model: str, prompt: dict, *, ca
             method="POST",
         )
         try:
-            with request.urlopen(req, timeout=180) as response:
+            with request.urlopen(req, timeout=480) as response:
                 payload = json.loads(response.read().decode("utf-8"))
             if index:
                 print(
@@ -1235,6 +1282,8 @@ def _call_responses_api(endpoint: str, key: str, model: str, prompt: dict, *, ca
                     flush=True,
                 )
                 continue
+            if _unavailable_model(exc.code, detail):
+                raise _ModelUnavailable(f"Model {model} unavailable for this account") from exc
             raise RuntimeError(f"OpenAI API HTTP {exc.code}: {detail}") from exc
         except error.URLError as exc:
             raise RuntimeError(f"OpenAI API connection error: {exc.reason}") from exc
@@ -1256,10 +1305,12 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
         cache_key=_cache_key(model,{"profile_contract":profile_contract["name"],
                                     "instructions":instructions,"prompt":prompt})
         result=_read_cache(cache_key)
+        fallback_used=False
         if result is None:
             response=_call_responses_api(endpoint,key,model,prompt,cache_key=cache_key,
                           request_kind=profile_contract.get("request_kind","profile_jd_tailored"),
                           instructions=instructions)
+            fallback_used=bool(response.get("_resume_model_fallback"))
             text=_extract_output_text(response)
             if not text:
                 raise RuntimeError("Resume LLM returned no output text")
@@ -1267,7 +1318,7 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
         if not isinstance(result,dict):
             raise RuntimeError("Resume LLM returned a non-object payload")
         accepted=profile_contract["validate"](result)
-        if accepted is not None:
+        if accepted is not None and not fallback_used:
             _write_cache(cache_key,result)
         return accepted
     prompt = build_prompt(job, profile, audit_feedback, coverage_plan)
@@ -1287,13 +1338,14 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
             "to cover the strongest verified missing or partial requirements, fix unsupported claims, "
             "or resolve specific actionable writing issues while preserving the underlying verified evidence. "
             "Never add/delete/reorder bullets, alter fixed history, or rewrite unrelated strong bullets. Keep each protected_match_anchors quote within its original section and employer, including the complete original bullet when preserve_full_bullet is true. Improve unprotected relevant bullets, summary and skill groups for actionable_supported_gaps. "
-            "Preserve every full match; use actual project context, not keywords alone. "
+            "Preserve every full match; use actual project context, not keywords alone. For each actionable gap, use the source quote and wording strategy to select a specific editable bullet or skills category; cover ALL supported gaps, not just the first one or two. Do not return a token patch. "
             "Recheck all recheck_previously_unmatched_gaps against the full master rather than ignoring them. A candidate-declared skill can go in Technical Skills without employer-specific corroboration. "
             "Use only verified master evidence. Return only the patch object."
         )
         instructions += patch_rule
         prompt["task"] = "Produce a surgical revision of best_previous_draft. " + patch_rule
         prompt["targeted_revision_base"] = previous
+        prompt.get("audit_feedback", {}).pop("best_previous_draft", None)
 
     def finalized(raw):
         if not matrix_mode:
@@ -1348,6 +1400,7 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
         **({"instructions":instructions} if matrix_mode else {}),
     )
 
+    fallback_used = bool(payload.get("_resume_model_fallback"))
     text = _extract_output_text(payload)
     if not text:
         raise RuntimeError(
@@ -1389,6 +1442,7 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
             request_kind="summary_retry",
             **({"instructions":MATRIX_WRITER_RULES + "\nSUMMARY REPAIR OVERRIDE: Return only a JSON object with a summary string; no other fields."} if matrix_mode else {}),
         )
+        fallback_used = fallback_used or bool(retry_payload.get("_resume_model_fallback"))
         retry_text = _extract_output_text(retry_payload)
         try:
             result = json.loads(retry_text)
@@ -1408,6 +1462,7 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
 
     # Cache the successful model response before deterministic normalization
     # and rendering. A later layout/PDF failure must never buy the same generation again.
-    _write_cache(cache_key, result)
+    if not fallback_used:
+        _write_cache(cache_key, result)
     return finalized(result)
 
