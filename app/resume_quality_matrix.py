@@ -919,6 +919,106 @@ def audit_rank(audit):
     return (min(ats,fit), ats+fit, audit.get("source_utilization_score") or 0,
             audit.get("human_quality_score") or 0)
 
+def strong_match_regressions(reference, candidate):
+    """Compare independently graded full matches on the same requirement IDs.
+
+    ATS and job-fit strengths are protected separately: a fully searchable
+    term is still worth retaining when its experience grade is only partial.
+    """
+    old = {row["id"]: row for row in reference.get("requirement_matrix", [])}
+    new = {row["id"]: row for row in candidate.get("requirement_matrix", [])}
+    losses = []
+    for rid, before in old.items():
+        after = new.get(rid, {})
+        for field, dimension in (("ats_match", "ats"), ("evidence_fit", "fit")):
+            if before.get(field) == "full" and after.get(field) != "full":
+                losses.append({"id": rid, "requirement": before["label"], "dimension": dimension,
+                               "previous": "full", "current": after.get(field, "missing")})
+    return losses
+
+
+def select_best_preserving_matches(candidates):
+    """Keep the best validated non-regressing draft on the common matrix."""
+    best, regressions = None, {}
+    for candidate in candidates:
+        audit = candidate.get("audit") or {}
+        if not audit.get("passed"):
+            continue
+        losses = strong_match_regressions(best["audit"], audit) if best else []
+        regressions[candidate["attempt"]] = losses
+        if losses:
+            continue
+        if best is None or audit_rank(audit) > audit_rank(best["audit"]):
+            best = candidate
+    return best, regressions
+
+
+def strong_match_anchors(audit, payload):
+    """Locate the actual previous draft text earning full ATS or fit credit.
+
+    Anchors are only literal text found in the existing draft, not new claims.
+    They can therefore be restored without moving work across employers.
+    """
+    if not isinstance(payload, dict):
+        return []
+    locations = [{"section": "summary", "text": payload.get("summary", "")}]
+    for category, skills in (payload.get("skills") or {}).items():
+        for skill in skills:
+            locations.append({"section": "skills", "category": category, "text": skill})
+    for role in payload.get("experience", []):
+        for idx, bullet in enumerate(role.get("bullets", [])):
+            locations.append({"section": "experience", "company": role["company"], "index": idx,
+                              "text": bullet})
+    anchors = {}
+    for row in audit.get("requirement_matrix", []):
+        dimensions = []
+        if row.get("ats_match") == "full":
+            dimensions.append(("ats", [row.get("pdf_evidence"), *row.get("searchable_terms", [])]))
+        if row.get("evidence_fit") == "full":
+            dimensions.append(("fit", [row.get("pdf_evidence")]))
+        for dimension, quotes in dimensions:
+            for quote in quotes:
+                if not quote:
+                    continue
+                preferred = locations
+                if dimension == "fit" and row.get("type") == "experience" and row.get("employer"):
+                    preferred = [loc for loc in locations if loc.get("company") == row["employer"]]
+                loc = next((loc for loc in preferred if grounded(quote, loc["text"])), None)
+                if loc:
+                    key = (loc["section"], loc.get("company"), loc.get("index"), loc.get("category"), norm(quote))
+                    item = anchors.setdefault(key, {**loc, "quote": quote, "requirements": []})
+                    item["requirements"].append({"id": row["id"], "dimension": dimension})
+    return list(anchors.values())
+
+
+def preserve_strong_payload(payload, anchors):
+    """Restore a lost literal anchor in its own section/employer only.
+
+    A targeted rewrite may extend a good bullet if the matched text survives;
+    otherwise restore the preceding bullet rather than losing the strong match.
+    Independent PDF review still checks the result and can reject a regression.
+    """
+    from copy import deepcopy
+    out = deepcopy(payload)
+    roles = {r["company"]: r for r in out.get("experience", [])}
+    for lock in anchors or []:
+        quote, old = lock["quote"], lock["text"]
+        if lock["section"] == "summary":
+            if not grounded(quote, out.get("summary", "")):
+                out["summary"] = old
+        elif lock["section"] == "skills":
+            skills = out.setdefault("skills", {})
+            if not any(grounded(quote, value) for group in skills.values() for value in group):
+                skills.setdefault(lock["category"], []).append(old)
+        elif lock["section"] == "experience":
+            role = roles.get(lock["company"])
+            if role and not any(grounded(quote, b) for b in role["bullets"]):
+                idx = lock["index"]
+                if 0 <= idx < len(role["bullets"]):
+                    role["bullets"][idx] = old
+    return out
+
+
 def requirement_review_report(audit, source_plan=()):
     """Compact complete per-draft diagnosis, with independent ATS and fit grades."""
     planned={r["id"]:r for r in source_plan or []}
@@ -937,6 +1037,7 @@ def requirement_review_report(audit, source_plan=()):
                 "evaluate_transferable_work")
         rows.append({"id":row["id"],"requirement":row["label"],"priority":row["priority"],
                      "ats":ats,"fit":fit,"action":action,
+                     "preserve_ats":ats=="full","preserve_fit":fit=="full",
                      "gap_reason":row.get("gap_reason",""),
                      "rewrite_opportunity":row.get("rewrite_opportunity",""),
                      "source_availability":opportunity.get("availability","not_assessed")})
@@ -969,5 +1070,9 @@ def revision_feedback(audit, previous_payload=None, error=None, *, source_plan=N
         "prior_attempts":history or [],
         "preserve_full_evidence":[r["id"] for r in audit.get("requirement_matrix",[])
                                   if r.get("ats_match")=="full" and r.get("evidence_fit")=="full"],
-        "retry_instruction":"Make a genuinely different, gap-targeted rewrite. Before writing, compare the complete best and most recent requirement review reports and the pre-writing source plan. Preserve every full ATS and fit match; address every supported missing or partial criterion, highest weights first. A missing relevant requirement is a real gap, not a not-applicable item. Do not treat non-resume logistics as missing or insert them into the resume. Do not repeat a previous draft. Improve the weakest matrix criteria using only documented candidate evidence. Translate actual project duties into exact natural JD wording whenever accurate. Resolve every concrete writing issue, even when its requirement already scores full; preserve the original substantive evidence and metrics. Remove unsupported claims. Preserve valid existing matches. Use concise, specific domain-correct project narratives showing the action, technology, data, business purpose and actual outcome. Neither keyword stuffing nor fabricated experience is permitted.",
+        "preserve_strong_ats":[r["id"] for r in audit.get("requirement_matrix",[]) if r.get("ats_match")=="full"],
+        "preserve_strong_fit":[r["id"] for r in audit.get("requirement_matrix",[]) if r.get("evidence_fit")=="full"],
+        "protected_match_anchors":strong_match_anchors(audit, previous_payload),
+        "latest_strong_match_regressions":strong_match_regressions(audit,last_audit) if last_audit else [],
+        "retry_instruction":"Make a genuinely different, gap-targeted rewrite. Before writing, compare the complete best and most recent requirement review reports and the pre-writing source plan. Preserve each full ATS match and each full fit match independently, including when the other dimension is partial. Retain the literal protected anchors in their own section and employer. Address every supported missing or partial criterion, highest weights first. A missing relevant requirement is a real gap, not a not-applicable item. Do not treat non-resume logistics as missing or insert them into the resume. Do not repeat a previous draft. Improve the weakest matrix criteria using only documented candidate evidence. Translate actual project duties into exact natural JD wording whenever accurate. Resolve every concrete writing issue, even when its requirement already scores full; preserve the original substantive evidence and metrics. Remove unsupported claims. Preserve valid existing matches. Use concise, specific domain-correct project narratives showing the action, technology, data, business purpose and actual outcome. Neither keyword stuffing nor fabricated experience is permitted.",
     }

@@ -55,6 +55,56 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(actions["R03"],"rewrite_supported_gap")
         self.assertIn("excluded",before["not_applicable_to_resume_score"])
 
+    def test_strong_dimensions_are_independently_protected(self):
+        initial=self.grade([finding(1,"full","partial","Python","Python"),*findings()[1:]])
+        feedback=m.revision_feedback(initial, {"summary":"Python experience",
+            "skills":{"Languages":["Python"],"BI":["Power BI"]},"experience":[]})
+        self.assertIn("R01",feedback["preserve_strong_ats"])
+        self.assertNotIn("R01",feedback["preserve_strong_fit"])
+        self.assertTrue(any(x["quote"]=="Python" for x in feedback["protected_match_anchors"]))
+        row=next(x for x in feedback["best_draft_requirement_review"]["requirements"] if x["id"]=="R01")
+        self.assertTrue(row["preserve_ats"])
+        self.assertFalse(row["preserve_fit"])
+
+    def test_anchor_repair_preserves_original_role_and_skills(self):
+        prior={"summary":"Built data solutions.","skills":{"Languages":["Python"],"BI":["Power BI"]},
+               "experience":[{"company":"Finance","bullets":["Designed financial transaction pipelines","Other work"]},
+                             {"company":"Healthcare","bullets":["Healthcare claims work"]}]}
+        review={"requirement_matrix":[
+            {"id":"R01","label":"Python","ats_match":"full","evidence_fit":"partial",
+             "pdf_evidence":"Python","searchable_terms":["Python"]},
+            {"id":"R03","label":"Financial pipelines","type":"experience","ats_match":"partial",
+             "evidence_fit":"full","pdf_evidence":"financial transaction pipelines","employer":"Finance"}]}
+        updated={"summary":"Improved summary.","skills":{"BI":["Power BI"]},
+                 "experience":[{"company":"Finance","bullets":["Unrelated replacement","Improved other work"]},
+                               {"company":"Healthcare","bullets":["Improved claims work"]}]}
+        repaired=m.preserve_strong_payload(updated,m.strong_match_anchors(review,prior))
+        self.assertEqual(repaired["skills"]["Languages"],["Python"])
+        self.assertEqual(repaired["experience"][0]["bullets"],["Designed financial transaction pipelines","Improved other work"])
+        self.assertEqual(repaired["experience"][1]["bullets"],["Improved claims work"])
+
+    def test_best_draft_never_promotes_lost_strong_match(self):
+        def audit(score, grades):
+            return {"passed":True,"internal_ats_score":score,"recruiter_fit_score":score,
+                    "requirement_matrix":[{"id":rid,"label":rid,"ats_match":ats,"evidence_fit":fit}
+                                          for rid,ats,fit in grades]}
+        first={"attempt":1,"audit":audit(80,[("R01","full","partial"),("R02","missing","missing")])}
+        regressed={"attempt":2,"audit":audit(90,[("R01","partial","full"),("R02","full","full")])}
+        improved={"attempt":3,"audit":audit(92,[("R01","full","partial"),("R02","full","full")])}
+        best,losses=m.select_best_preserving_matches([first,regressed,improved])
+        self.assertEqual(best["attempt"],3)
+        self.assertEqual(losses[2],[{"id":"R01","requirement":"R01","dimension":"ats","previous":"full","current":"partial"}])
+        self.assertEqual(losses[3],[])
+        only_best,_=m.select_best_preserving_matches([first,regressed])
+        self.assertEqual(only_best["attempt"],1)
+
+    def test_skill_groups_are_repaired_without_adding_new_skills(self):
+        from app.llm_resume_writer import _regroup_matrix_skills
+        source={"Languages":["Python","SQL"],"Visualization":["Power BI"],"Platforms":["Snowflake"]}
+        generated={"Cloud":["Python","Snowflake"],"Other":["Power BI","Python"]}
+        self.assertEqual(_regroup_matrix_skills(generated,source),{
+            "Languages":["Python"],"Platforms":["Snowflake"],"Visualization":["Power BI"]})
+
     def test_full_matrix_penalizes_required_missing_but_or_is_one_criterion(self):
         a=self.grade(findings())
         self.assertEqual(a["requirements_evaluated"],4)
@@ -585,6 +635,27 @@ class OptimizationTests(unittest.TestCase):
         self.assertIn("Improved transaction pipeline",result["experience"][0]["bullets"])
         self.assertEqual(result["experience"][1],previous["experience"][1])
 
+    def test_summary_repair_does_not_regenerate_bullets_or_skills(self):
+        from app import llm_resume_writer as writer
+        import os,json
+        job=SimpleNamespace(title="Engineer",company="Example",description=JD)
+        initial={"summary":"Too short","skills":{"Languages":["Python"]},
+                 "experience":[{"company":"Finance","bullets":["Financial data pipeline"]}]}
+        repair={"summary":"Repaired summary."}
+        with patch.dict(os.environ,{"OPENAI_API_KEY":"test-only"}), \
+             patch.object(writer,"_read_cache",return_value=None), \
+             patch.object(writer,"_call_responses_api",side_effect=[
+                 {"output_text":json.dumps(initial)},{"output_text":json.dumps(repair)}]) as api, \
+             patch.object(writer,"_summary_contract_violations",side_effect=[["too short"],[]]), \
+             patch.object(writer,"_write_cache"), \
+             patch.object(writer,"_normalize_generated_resume",side_effect=lambda x,*a,**k:x):
+            result=writer.generate_with_llm(job,coverage_plan={"quality_matrix":MATRIX})
+        self.assertEqual(api.call_count,2)
+        self.assertEqual(result["summary"],repair["summary"])
+        self.assertIn("Financial data pipeline",result["experience"][0]["bullets"])
+        self.assertIn("Python",result["skills"]["Languages"])
+        self.assertIn("SUMMARY REPAIR OVERRIDE",api.call_args.kwargs["instructions"])
+
     def test_first_pass_shortlists_real_work_across_all_employers(self):
         base={"skills":{"Languages":["Python"],"BI":["Power BI"]},
               "experience":[{"company":"Finance","bullets":["Designed financial transaction pipelines using Python"]},
@@ -606,6 +677,9 @@ class OptimizationTests(unittest.TestCase):
         self.assertEqual(_matrix_revision_strategy(1,feedback),"first_pass")
         self.assertEqual(_matrix_revision_strategy(2,feedback),"full_rewrite")
         self.assertEqual(_matrix_revision_strategy(3,feedback),"full_rewrite")
+        real_feedback={**feedback,"preserve_strong_ats":["R01"],"preserve_strong_fit":["R01"]}
+        self.assertEqual(_matrix_revision_strategy(2,real_feedback),"targeted_patch")
+        self.assertEqual(_matrix_revision_strategy(3,real_feedback),"targeted_patch")
         near={**feedback,"previous_ats_score":94,"previous_job_fit":93,"best_draft_gaps_ranked":[{"id":"R02"}]}
         self.assertEqual(_matrix_revision_strategy(2,near),"targeted_patch")
         self.assertEqual(_matrix_revision_strategy(3,near),"targeted_patch")

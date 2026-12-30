@@ -343,11 +343,14 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
                 for c in candidates:
                     if c.get("audit"):
                         c["audit"].update(matrix_quality.source_utilization(c["audit"],source_plan))
-                eligible = [c for c in candidates if c.get("audit") and c["audit"]["passed"]]
-                best = max(eligible, key=lambda c:matrix_quality.audit_rank(c["audit"]), default=None)
+                best, regressions = matrix_quality.select_best_preserving_matches(candidates)
                 audit = candidate["audit"]
+                lost_strong_matches = regressions.get(attempt, [])
+                if lost_strong_matches:
+                    print(f"FULL JD MATRIX | draft {attempt} lost {len(lost_strong_matches)} previously strong matches; retained best non-regressing draft", flush=True)
                 last_audit = audit
-                history.append({"attempt":attempt,"status":"REVIEWED" if audit["passed"] else "SOURCE_REJECTED",
+                history.append({"attempt":attempt,"status":("REVIEWED_REGRESSION" if lost_strong_matches else "REVIEWED") if audit["passed"] else "SOURCE_REJECTED",
+                                "strong_match_regressions":lost_strong_matches,
                                 "ats":audit["internal_ats_score"],"fit":audit["recruiter_fit_score"],
                                 "requirements":len(matrix),
                                 "requirement_review":matrix_quality.requirement_review_report(audit,source_plan),
@@ -398,6 +401,8 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
                 if r.get("ats_match")!="full" and opportunities.get(r["id"],{}).get("availability") in ("full","partial")]
         audit["source_evidence_not_documented"]=[r["label"] for r in source_plan if r["availability"]=="missing"]
         audit["review_required"]=not audit["both_targets_met"]
+        audit["selected_requirement_review"] = matrix_quality.requirement_review_report(audit, source_plan)
+        audit["strong_match_preservation"] = "Non-regressing draft selection using independent ATS and fit grades"
         audit.update(generation_attempts=attempts, selected_attempt=best["attempt"],
                      optimization_history=history, optimization_limit=matrix_quality.MAX_ATTEMPTS,
                      optimization_result="BOTH_TARGETS_MET" if audit["both_targets_met"] else "BEST_VERIFIED_RESUME_BELOW_TARGET",

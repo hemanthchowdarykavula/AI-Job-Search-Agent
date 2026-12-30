@@ -351,13 +351,18 @@ fields, explanations or scores. Keep an Environment technology-only footer throu
 """
 
 def _matrix_revision_strategy(attempt, audit_feedback):
-    """Use a whole-resume rewrite when gaps are broad; local edits when near target."""
+    """Preserve the best independently reviewed draft, even with broad gaps."""
     if attempt <= 1:
         return "first_pass"
     feedback = audit_feedback or {}
     previous = feedback.get("best_previous_draft")
     if not isinstance(previous, dict) or not previous.get("experience") or not previous.get("skills"):
         return "full_rewrite"
+    # Production feedback carries separate strong-match sets from the actual
+    # PDF. Use indexed revisions regardless of the score; a wide gap can
+    # require several targeted edits across roles, not a wholesale rewrite.
+    if feedback.get("preserve_strong_ats") or feedback.get("preserve_strong_fit"):
+        return "targeted_patch"
     if not feedback.get("preserve_full_evidence"):
         return "full_rewrite"
     scores = [feedback.get("previous_ats_score"), feedback.get("previous_job_fit")]
@@ -483,7 +488,7 @@ def build_prompt(job, profile=None, audit_feedback=None, coverage_plan=None):
             "attempt":attempt, "ats_target":95, "job_fit_target":95, "mode":strategy,
             "approach":{
                 "first_pass":"Independently map the complete JD to the strongest achievements across all employers. Optimize the entire resume before returning the first draft.",
-                "targeted_patch":"Preserve the good draft; precisely repair the few remaining supported gaps and concrete writing defects.",
+                "targeted_patch":"Preserve the independently scored strong matches; repair all remaining supported gaps and writing defects, across as many applicable roles as necessary.",
                 "full_rewrite":"Rebuild the summary, skills and relevant bullets across every role using the original candidate baseline and the best/last independent audit. Preserve full matches and metrics. Avoid anchoring to the inadequate prior wording."
             }[strategy],
             "source_plan":coverage_plan.get("prewrite_source_opportunities",[]),
@@ -1039,6 +1044,30 @@ def _assert_no_duplicate_technologies(skills: dict, experience: list[dict]) -> N
             )
 
 
+def _regroup_matrix_skills(skills, master_skills):
+    """Use known skill families, not arbitrary model-assigned headings.
+
+    The master provides the taxonomy for known tools. Unmapped but documented
+    skills can retain the adaptive heading used by the writer; the independent
+    review still checks their factual validity. Never insert a missing skill here.
+    """
+    known = {}
+    for category, values in master_skills.items():
+        for value in values:
+            known.setdefault(_canonical_technology_label(value).casefold(), category)
+    out, emitted = {}, set()
+    for category, values in skills.items():
+        for value in values:
+            label = _canonical_technology_label(value)
+            key = label.casefold()
+            if key in emitted:
+                continue
+            target = known.get(key, category)
+            out.setdefault(target, []).append(label)
+            emitted.add(key)
+    return out
+
+
 def _normalize_generated_resume(result: dict, job, *, matrix_mode=False) -> dict:
     normalized = deepcopy(result)
     description = job.description or ""
@@ -1061,7 +1090,9 @@ def _normalize_generated_resume(result: dict, job, *, matrix_mode=False) -> dict
         description,
     )
     if matrix_mode:
-        normalized["skills"] = _compact_matrix_skills(normalized["skills"])
+        from app import resume_quality_matrix as quality
+        categorized_source = quality.master_for_job(job,load_master_resume()).get("skills", {})
+        normalized["skills"] = _compact_matrix_skills(_regroup_matrix_skills(normalized["skills"], categorized_source))
     _assert_no_duplicate_technologies(
         normalized["skills"],
         normalized["experience"],
@@ -1264,7 +1295,7 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
             "best_previous_draft). Omit unchanged summary and skills. Replace only bullets needed "
             "to cover the strongest verified missing or partial requirements, fix unsupported claims, "
             "or resolve specific actionable writing issues while preserving the underlying verified evidence. "
-            "Never add/delete/reorder bullets, alter fixed history, or rewrite unrelated strong bullets. "
+            "Never add/delete/reorder bullets, alter fixed history, or rewrite unrelated strong bullets. Keep each protected_match_anchors quote within its original section and employer. "
             "Preserve every full match; use actual project context, not keywords alone. "
             "Use only verified master evidence. Return only the patch object."
         )
@@ -1277,6 +1308,7 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
             return _normalize_generated_resume(raw, job)
         from app import resume_quality_matrix as quality
         if raw.get("skills") and raw.get("experience"):
+            raw = quality.preserve_strong_payload(raw,(audit_feedback or {}).get("protected_match_anchors", []))
             raw = quality.restore_verified_skills(raw,coverage_plan["quality_matrix"],
                 quality.master_for_job(job,load_master_resume()))
         normalized = _normalize_generated_resume(raw, job, matrix_mode=True)
@@ -1343,10 +1375,11 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
             retry_prompt["task"] = (
                 "Correct only the Professional Summary: one 75-100 word paragraph, 3-5 complete sentences, "
                 "lead with verified JD-relevant qualifications, concrete project skills and impact. "
-                "Preserve factual evidence and all good matches." +
-                (" Return the complete targeted patch including the corrected summary." if targeted
-                 else " Return the full resume payload with all other valid content preserved.")
+                "Preserve factual evidence and all strong summary anchors. Return only a JSON object "
+                "with a single summary string. The completed bullets and skills will remain unchanged."
             )
+            retry_prompt["draft_to_summarize"] = result
+            summary_to_repair = result
         retry_payload = _call_responses_api(
             endpoint,
             key,
@@ -1354,7 +1387,7 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
             retry_prompt,
             cache_key=cache_key,
             request_kind="summary_retry",
-            **({"instructions":instructions} if matrix_mode else {}),
+            **({"instructions":MATRIX_WRITER_RULES + "\nSUMMARY REPAIR OVERRIDE: Return only a JSON object with a summary string; no other fields."} if matrix_mode else {}),
         )
         retry_text = _extract_output_text(retry_payload)
         try:
@@ -1363,7 +1396,12 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
             raise RuntimeError(f"OpenAI returned non-JSON resume output on summary retry: {retry_text[:1200]}") from exc
         if not isinstance(result, dict):
             raise RuntimeError("OpenAI returned a summary-retry payload that is not a JSON object")
-        result = assemble(result)
+        if matrix_mode:
+            if set(result) != {"summary"} or not isinstance(result.get("summary"),str):
+                raise RuntimeError("Summary repair must return only a summary string")
+            result = {**summary_to_repair, "summary":result["summary"]}
+        else:
+            result = assemble(result)
         remaining = _summary_contract_violations(result.get("summary"),matrix_mode=matrix_mode)
         if remaining:
             raise RuntimeError("Generated Professional Summary failed quality contract after retry: " + "; ".join(remaining))
