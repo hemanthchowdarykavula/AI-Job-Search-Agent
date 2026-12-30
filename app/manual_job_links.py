@@ -1563,11 +1563,13 @@ function matrixMeta(r){
     label="Previous resume retained"+(a.last_regeneration_outcome==="NEW_REVIEW_FAILED"?" · new review failed":" · no improved draft")+(a.matrix_version?"":" · legacy scores");
   }
   let details=a.matrix_version?' · '+esc(a.requirements_evaluated)+' JD criteria · '+esc(a.generation_attempts)+' draft(s)'+(a.selected_attempt?' · selected '+esc(a.selected_attempt):''):'';
+  if(a.searchable_jd_coverage!=null)details+=' · JD search coverage '+esc(a.searchable_jd_coverage)+'%';
   if(a.resume_parse_score!=null)details+=' · PDF parsing '+esc(a.resume_parse_score)+'%';
   if(a.source_utilization_score!=null)details+=' · verified evidence used '+esc(a.source_utilization_score)+'%';
   if(a.writing_quality_score!=null)details+=' · writing quality '+esc(a.writing_quality_score)+'%';
-  let gaps=a.matrix_version&&(a.missing_jd_keywords||[]).length?'<span>Gaps: '+esc(a.missing_jd_keywords.slice(0,5).join("; "))+'</span>':'';
-  return '<span>ATS '+esc(score)+'% · Fit '+esc(fit??"—")+'% · '+esc(label)+details+'</span>'+gaps;
+  let gaps=a.matrix_version&&(a.missing_jd_keywords||[]).length?'<span>JD search gaps: '+esc(a.missing_jd_keywords.slice(0,5).join("; "))+'</span>':'';
+  let missing=a.matrix_version&&(a.source_evidence_not_documented||[]).length?'<span>Not documented: '+esc(a.source_evidence_not_documented.slice(0,5).join("; "))+'</span>':'';
+  return '<span>ATS estimate '+esc(score)+'% · Fit '+esc(fit??"—")+'% · '+esc(label)+details+'</span>'+gaps+missing;
 }
 function labelStatus(v){return String(v||"Needs attention").replaceAll("_"," ").toLowerCase().replace(/\b\w/g,m=>m.toUpperCase())}
 function reason(r){return r.ignore_reason||r.error||((r.status||"").includes("INCOMPLETE")?"The exact job metadata or full JD could not be verified.":"This link did not complete the production quality gates.")}
@@ -1601,8 +1603,9 @@ function render(){
   readyCount.textContent="Showing "+visibleRows.length+" jobs";
   jobs.innerHTML=visibleRows.map(r=>{
     let applied=r.application_status==="SUBMITTED_CONFIRMED";
+    let belowTarget=!location.pathname.startsWith("/profile-2/") && r.ats_audit?.matrix_version && !r.ats_audit?.both_targets_met;
     let meta=[ats(r),r.requisition_id?("Req "+r.requisition_id):"Manual link"].filter(Boolean);
-    return '<div class="row"><div class="jobInfo"><div class="title">'+esc(r.title||"Job opening")+'</div><div class="meta"><span class="company">'+esc(r.company||"Company")+'</span><span class="metaDot">•</span><span>'+esc(meta[0]||"Direct employer page")+'</span>'+(meta[1]?'<span class="metaDot">•</span><span>'+esc(meta[1])+'</span>':'')+'</div><div class="meta" style="margin-top:5px"><span>Updated '+esc(nice(r.updated_at))+'</span>'+matrixMeta(r)+'</div></div><div class="statusCell"><span class="badge '+(applied?'applied':'ready')+'">'+(applied?'Applied':'Ready to apply')+'</span></div><div class="created">'+(applied?nice(r.submitted_at||r.updated_at):"—")+'</div><div class="actions">'+(r.url?'<a class="btn primary" href="'+esc(r.url)+'" target="_blank" rel="noopener">Open Job</a>':'<span></span>')+(r.resume_url?'<a class="btn" href="'+esc(r.resume_url)+'" target="_blank" rel="noopener">View Resume</a>':'<span></span>')+(!applied?'<button class="btn" data-applied="'+esc(r.key)+'">✓ Mark Applied</button>':'<span class="badge applied">✓ Applied</span>')+'<div class="menuWrap"><button class="btn" data-menu="1">•••</button><div class="menu"><button class="btn deleteBtn" data-delete="'+esc(r.key)+'">Delete</button></div></div></div></div>';
+    return '<div class="row"><div class="jobInfo"><div class="title">'+esc(r.title||"Job opening")+'</div><div class="meta"><span class="company">'+esc(r.company||"Company")+'</span><span class="metaDot">•</span><span>'+esc(meta[0]||"Direct employer page")+'</span>'+(meta[1]?'<span class="metaDot">•</span><span>'+esc(meta[1])+'</span>':'')+'</div><div class="meta" style="margin-top:5px"><span>Updated '+esc(nice(r.updated_at))+'</span>'+matrixMeta(r)+'</div></div><div class="statusCell"><span class="badge '+(applied?'applied':'ready')+'">'+(applied?'Applied':belowTarget?'Review recommended':'Ready to apply')+'</span></div><div class="created">'+(applied?nice(r.submitted_at||r.updated_at):"—")+'</div><div class="actions">'+(r.url?'<a class="btn primary" href="'+esc(r.url)+'" target="_blank" rel="noopener">Open Job</a>':'<span></span>')+(r.resume_url?'<a class="btn" href="'+esc(r.resume_url)+'" target="_blank" rel="noopener">View Resume</a>':'<span></span>')+(!applied?'<button class="btn" data-applied="'+esc(r.key)+'">✓ Mark Applied</button>':'<span class="badge applied">✓ Applied</span>')+'<div class="menuWrap"><button class="btn" data-menu="1">•••</button><div class="menu"><button class="btn deleteBtn" data-delete="'+esc(r.key)+'">Delete</button></div></div></div></div>';
   }).join("")||'<div class="empty"><b>No completed resumes yet</b>Ready jobs will appear here automatically after extraction, tailoring, and validation finish.</div>';
 }
 function renderAttention(){

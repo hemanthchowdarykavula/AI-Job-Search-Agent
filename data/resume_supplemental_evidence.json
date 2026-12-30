@@ -1,0 +1,10 @@
+{
+  "skills": [
+    {
+      "category": "AI-Assisted Productivity",
+      "value": "ChatGPT (AI-assisted research and development workflows)",
+      "jd_triggers": ["ChatGPT", "generative AI", "GenAI", "AI-assisted", "digital fluency", "emerging technologies"],
+      "provenance": "The candidate directly uses ChatGPT to research, organize and guide iterative development of the AI Job Search Agent. General productivity skill only; not attributed to any employer or claimed professional GenAI implementation."
+    }
+  ]
+}

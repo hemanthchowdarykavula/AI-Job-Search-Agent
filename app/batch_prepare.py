@@ -226,20 +226,39 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
     """
     global DRAFT_RESUME_DIR
     job.matrix_source_only = True
-    master = load_master_resume()
+    master = matrix_quality.master_for_job(job,load_master_resume())
     matrix = matrix_quality.extract_matrix(job, coverage_plan)
-    source_plan = matrix_quality.plan_source_evidence(job, matrix, master)
+    # First draft is JD-first: its writer gets the complete JD and full candidate
+    # baseline without an extra planning call that can prematurely narrow the
+    # search. After reviewing the actual PDF, plan targeted fixes if necessary.
+    source_plan = []
+    planned_matrix_signature = None
     generation_id = coverage_plan.get("manual_regeneration_id") or uuid.uuid4().hex
     seen_drafts = set()
     last_payload = None
     last_audit = None
     candidates, history = [], []
-    print(f"FULL JD MATRIX | prewrite evidence planned | requirements={len(matrix)} | supported={sum(r['availability']!='missing' for r in source_plan)}",flush=True)
+    print(f"FULL JD MATRIX | JD-first generation | requirements={len(matrix)}",flush=True)
     best = None
     feedback = None
     attempts = 0
     last_error = None
     original_dir = DRAFT_RESUME_DIR
+
+    def ensure_revision_plan(current_matrix):
+        nonlocal source_plan, planned_matrix_signature
+        signature = tuple((r["id"],r["label"]) for r in current_matrix)
+        if signature == planned_matrix_signature:
+            return
+        planned_matrix_signature = signature
+        try:
+            source_plan = matrix_quality.plan_source_evidence(job,current_matrix,master)
+            print(f"FULL JD MATRIX | revision opportunities | requirements={len(current_matrix)} | supported={sum(r['availability']!='missing' for r in source_plan)}",flush=True)
+        except Exception as exc:
+            # The independent PDF audit remains authoritative. A secondary
+            # revision-planning API error must not discard a valid first draft.
+            source_plan = []
+            print(f"FULL JD MATRIX | revision planner unavailable: {type(exc).__name__} | using independent review",flush=True)
 
     def review(candidate, current_matrix):
         candidate["audit"] = None
@@ -310,9 +329,17 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
                     for c in candidates:
                         c["audit"] = None
                     best = None
-                    source_plan = matrix_quality.plan_source_evidence(job,matrix,master)
+                    planned_matrix_signature = None
                     for c in candidates:
                         review(c, matrix)
+                # Use the review to drive targeted revisions. This planning is
+                # optional and never holds the initial writer or independently
+                # validated artifact. Keep its diagnostics for every candidate.
+                if not candidate["audit"].get("both_targets_met"):
+                    ensure_revision_plan(matrix)
+                for c in candidates:
+                    if c.get("audit"):
+                        c["audit"].update(matrix_quality.source_utilization(c["audit"],source_plan))
                 eligible = [c for c in candidates if c.get("audit") and c["audit"]["passed"]]
                 best = max(eligible, key=lambda c:matrix_quality.audit_rank(c["audit"]), default=None)
                 audit = candidate["audit"]
@@ -338,7 +365,7 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
                 candidates.clear()
                 best = None
                 history.append({"attempt":attempt,"status":"MATRIX_EXPANDED","requirements":len(matrix)})
-                source_plan = matrix_quality.plan_source_evidence(job,matrix,master)
+                ensure_revision_plan(matrix)
                 feedback = matrix_quality.revision_feedback({},error="Review the expanded full JD requirement matrix.",
                            source_plan=source_plan,last_audit=last_audit,last_payload=last_payload,history=history)
                 last_error = "Independent review found additional material JD requirements."

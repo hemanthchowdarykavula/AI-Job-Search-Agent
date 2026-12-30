@@ -284,7 +284,8 @@ action + technical method + data/system + business purpose or documented outcome
 written and concise. Never insert healthcare/retail context in Fidelity or cross-domain
 claims in Cigna/Target. Retain original employer cloud/work evidence; do not switch cloud
 to match a JD if the source does not establish that cloud for that role. A listed skill may
-remain a skill without invented work experience. Prefer a genuine related accomplishment
+remain a skill without invented work experience. Supplemental general productivity skills
+must only be presented as general skills/familiarity, never as employer-specific claims. Prefer a genuine related accomplishment
 over a falsely exact match. Do not add quantified results absent the master. Preserve fixed
 history, exact bullet counts, natural varied verbs and compact two-page layout. Review
 matrix feedback and improve only source-backed omissions; do not try to fool the scorer.
@@ -297,17 +298,25 @@ business purpose sentence per bullet, about 20-35 words when possible; avoid rep
 generic responsibilities, walls of text and redundant tools. Keep documented accomplishments
 and measurable outcomes when relevant. Preserve chronological role order and the two-page format.
 TARGET FIRST DRAFT: 95% ATS and 95% evidence-backed job fit wherever the verified history
-supports it. Before writing, study every scored requirement and its prewrite_source_opportunities
-entry; plan where each verified full or partial opportunity will appear in the summary, skills,
-or a specific employer bullet. Prioritize required/core duties; express them in explicit,
-natural JD terminology where semantically accurate. Do not simply paraphrase the master or
+supports it. Before writing, study every scored requirement against the full job description and
+complete master resume. Do not wait for a supplemental evidence-planning pass. If a revision
+has an opportunity plan, use it as additional guidance, not a replacement for reading the
+whole JD and candidate baseline. Plan where each relevant competency appears in summary, skills,
+or a specific employer bullet. Keep JD-relevant confirmed metrics (including scale, validation
+counts and performance gains) when the source gives them; do not drop evidence for vague phrasing.
+Prioritize required/core duties; express the actual competency with recognizable JD words where
+semantically accurate, deliberately distinguishing software programming, design, analysis,
+testing, debugging, installation and maintenance, and requirements collaboration. Do not hide
+relevant genuine skills under vague category names and do not merely match keywords. Do not simply paraphrase the master or
 preserve irrelevant wording. Translate real engineering activities into the employer's language
 (e.g. program data processing applications, test transformations with documented validation
 rules, maintain deployment automation) without claiming unverified duties. Keep meaningful
 technical/business context and measurable documented achievements. Use the strongest applicable
 work across ALL employers rather than focusing only on Fidelity. On revision compare best and
 most recent scored drafts and change actual summary, skills, and evidence bullets for each
-supported gap. Preserve full matches and never duplicate a previous draft. If no evidence
+supported gap. Act on specific writing_issues from the PDF reviewer (e.g. duplicate accomplishments,
+overlong sentences or repeated verbs); eliminate duplicate project bullets and replace them with
+distinct verified accomplishments, preserving fixed bullet count and meaningful scope. Preserve full matches and never duplicate a previous draft. If no evidence
 supports a requirement, leave it unmet instead of manufacturing experience. Do not add travel,
 office attendance, salary or other eligibility language to a resume just to increase a score.
 """
@@ -410,16 +419,20 @@ def build_prompt(job, profile=None, audit_feedback=None, coverage_plan=None):
         },
     }
     if matrix_mode:
+        from app import resume_quality_matrix as quality
+        relevant_master = quality.master_for_job(job,load_master_resume())
         attempt = int(coverage_plan.get("matrix_draft_attempt") or 1)
+        prompt["master_resume_technical_baseline"]["skills"] = relevant_master["skills"]
+        prompt["supplemental_general_skills"] = relevant_master.get("supplemental_general_skills",[])
         prompt["structure_contract"].update(summary_min_words=65,summary_target_words="75-100",
             summary_min_sentences=3,summary_max_sentences=5)
         prompt["quality_contract"].update(cover_required_and_material_jd_targets_primarily_in_fidelity=False)
-        prompt["task"] = "Aim for 95% ATS and 95% job fit on draft one by covering every defensible requirement with natural, specific, source-backed evidence from the prewriting plan. Prioritize credible project work over keyword count."
+        prompt["task"] = "Create the strongest JD-first resume possible: aim for 95% ATS and 95% job fit on draft one. Read every responsibility and qualification in the complete JD; map each to the full candidate baseline using natural, specific project narratives. Prioritize accurate, readable project work over keyword count."
         prompt["optimization_strategy"] = {
             "attempt":attempt, "ats_target":95, "job_fit_target":95,
             "approach":("First-pass requirement-to-bullet mapping and complete rewrite of relevant evidence." if attempt==1 else
                         "Gap-by-gap targeted rewrite against best and latest independent audit; preserve full matches." if attempt==2 else
-                        "Independently rebuild the missing/partial evidence sections using alternative verified accomplishments and avoid both previous wordings."),
+                        "Improve the remaining genuine missing/partial evidence and specific writing defects using alternative verified accomplishments; preserve all full matches and documented metrics."),
             "source_plan":coverage_plan.get("prewrite_source_opportunities",[]),
         }
         prompt["technical_source_policy"].update(fidelity_sources=["master_resume_baseline"],
@@ -1068,7 +1081,8 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
             "optional summary (complete replacement), optional skills (complete replacement taxonomy), "
             "and bullet_replacements (list of {company, index, text}; index is zero-based in "
             "best_previous_draft). Omit unchanged summary and skills. Replace only bullets needed "
-            "to cover the strongest verified missing or partial requirements or fix unsupported claims. "
+            "to cover the strongest verified missing or partial requirements, fix unsupported claims, "
+            "or resolve specific actionable writing issues while preserving the underlying verified evidence. "
             "Never add/delete/reorder bullets, alter fixed history, or rewrite unrelated strong bullets. "
             "Preserve every full match; use actual project context, not keywords alone. "
             "Use only verified master evidence. Return only the patch object."
@@ -1082,7 +1096,8 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
             return _normalize_generated_resume(raw, job)
         from app import resume_quality_matrix as quality
         if raw.get("skills") and raw.get("experience"):
-            raw = quality.restore_verified_skills(raw,coverage_plan["quality_matrix"],load_master_resume())
+            raw = quality.restore_verified_skills(raw,coverage_plan["quality_matrix"],
+                quality.master_for_job(job,load_master_resume()))
         normalized = _normalize_generated_resume(raw, job, matrix_mode=True)
         return quality.prioritize_payload(normalized,coverage_plan["quality_matrix"],
                                           coverage_plan.get("prewrite_source_opportunities",[]))

@@ -143,6 +143,51 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(len(matrix),1)
         self.assertEqual(m.expand_matrix(matrix,[example],jd),matrix)
 
+    def test_illustrative_tools_are_not_mandatory_but_named_requirements_remain(self):
+        jd="Digital fluency and emerging technologies such as Generative AI tools (e.g. ChatGPT). Required: Python."
+        matrix=m.normalize_requirements({"requirements":[
+            {"label":"Digital fluency","priority":"required","type":"skill","jd_quote":"Digital fluency and emerging technologies such as Generative AI tools (e.g. ChatGPT)","keyword_groups":[["Generative AI tools","ChatGPT"]]},
+            {"label":"Python","priority":"required","type":"skill","jd_quote":"Required: Python","keyword_groups":[["Python"]]}]},jd)
+        self.assertEqual(matrix[0]["keyword_groups"],[])
+        self.assertEqual(matrix[1]["keyword_groups"],[["Python"]])
+
+    def test_same_or_choice_must_appear_in_source_and_pdf(self):
+        self.assertIsNone(m.searchable_group_evidence(["Python","Scala"],"Python","Scala"))
+        self.assertEqual(m.searchable_group_evidence(["Python","Scala"],"Python","Python and Scala"),"Python")
+        self.assertEqual(m.searchable_group_evidence(["Kubernetes"],"K8s","Kubernetes"),"Kubernetes")
+
+    def test_ats_retrieval_and_professional_depth_are_independent(self):
+        pdf="Python. Technical Skills: Kubernetes. Financial transaction pipelines. Power BI."
+        source="Python. Technical Skills: Kubernetes. Designed and monitored financial transaction pipelines. Power BI."
+        f=findings()
+        f[1]=finding(2,"partial","partial","Kubernetes","Kubernetes")
+        a=m.grade_matrix(MATRIX,rating(f),pdf,source,{}, {},LEGACY)
+        self.assertEqual(a["requirement_matrix"][1]["ats_match"],"full")
+        self.assertEqual(a["requirement_matrix"][1]["evidence_fit"],"partial")
+        self.assertEqual(a["requirement_matrix"][1]["searchable_terms"],["Kubernetes"])
+        self.assertGreater(a["internal_ats_score"],a["recruiter_fit_score"])
+
+    def test_actionable_pdf_writing_issue_reaches_revision_prompt(self):
+        r=rating(findings());r["writing_quality"]["natural_readability"]="partial"
+        r["writing_issues"]=[
+            {"dimension":"natural_readability","pdf_quote":"Financial transaction pipelines","problem":"Generic fragment","rewrite_instruction":"Use concrete documented design action"},
+            {"dimension":"natural_readability","pdf_quote":"Not in document","problem":"unfounded","rewrite_instruction":"Ignore"}]
+        a=m.grade_matrix(MATRIX,r,PDF,MASTER,{}, {},LEGACY)
+        self.assertEqual(len(a["writing_issues"]),1)
+        self.assertEqual(m.revision_feedback(a)["actionable_writing_issues"],a["writing_issues"])
+
+    def test_general_supplemental_skill_is_relevant_only_and_not_work_history(self):
+        base={"skills":{"Languages":["Python"]},"experience":[{"company":"Finance","bullets":["Designed transaction pipelines"]}]}
+        relevant=m.master_for_job(SimpleNamespace(description="Digital fluency with ChatGPT"),base)
+        unrelated=m.master_for_job(SimpleNamespace(description="Python database engineer"),base)
+        self.assertEqual(unrelated,base)
+        self.assertEqual(relevant["experience"],base["experience"])
+        self.assertIn("ChatGPT",str(relevant["skills"]))
+        self.assertNotIn("ChatGPT",str(base))
+        result=m.restore_verified_skills({"summary":"Engineer","skills":{"Languages":["Python"]},"experience":base["experience"]},[],relevant)
+        self.assertIn("ChatGPT",str(result["skills"]))
+        self.assertEqual(result["experience"],base["experience"])
+
     def test_prewrite_opportunity_requires_verified_evidence(self):
         from app import llm_resume_writer as writer
         job=SimpleNamespace(title="Engineer",description=JD)
@@ -307,6 +352,41 @@ class OptimizationTests(unittest.TestCase):
                 self.assertTrue(a["both_targets_met"])
                 if expected_attempts==3:
                     self.assertEqual(history[1]["status"],"DUPLICATE_DRAFT")
+
+    def test_jd_first_writer_runs_even_if_later_revision_planner_fails(self):
+        with tempfile.TemporaryDirectory() as folder:
+            d=Path(folder)
+            events=[]
+            def generate(*args,**kwargs):
+                events.append("writer")
+                self.assertEqual(kwargs["coverage_plan"]["prewrite_source_opportunities"],[])
+                return {"v":len(events)}
+            def plan(*args):
+                events.append("planner")
+                raise RuntimeError("planner unavailable")
+            def render(*args,**kwargs):
+                n=events.count("writer");p=d/f"attempt{n}";p.mkdir()
+                doc=p/"resume.docx";pdf=p/"resume.pdf";doc.write_text("doc");pdf.write_text("pdf")
+                return str(doc),str(pdf),{"passed":True}
+            def promote(doc):
+                p=d/"final";p.mkdir();target=p/"resume.docx";Path(doc).replace(target);return str(target)
+            def audit(a,f):
+                return {"internal_ats_score":a,"recruiter_fit_score":f,"unsupported_claims":[],"both_targets_met":a>=95 and f>=95}
+            job=SimpleNamespace(title="Engineer",company="Example",description=JD)
+            with patch.object(m,"extract_matrix",return_value=MATRIX), \
+                 patch.object(m,"plan_source_evidence",side_effect=plan), \
+                 patch.object(batch,"generate_with_llm",side_effect=generate), \
+                 patch.object(batch,"_render_draft",side_effect=render), \
+                 patch.object(batch,"ats_audit",return_value={"passed":True,"quality_gates":{}}), \
+                 patch.object(batch,"Document"),patch.object(batch,"_experience_bullets",return_value={}), \
+                 patch.object(m,"assess_pdf",side_effect=[audit(90,91),audit(96,96)]), \
+                 patch.object(batch,"_promote_approved_resume",side_effect=promote), \
+                 patch.object(batch,"validate_docx_pdf_parity",return_value={"passed":True}), \
+                 patch.object(batch,"DRAFT_RESUME_DIR",str(d/"temporary")):
+                path,pdf,a,_,_=batch._prepare_matrix_resume(job,{}, {})
+            self.assertEqual(events,["writer","planner","writer"])
+            self.assertTrue(a["both_targets_met"])
+            self.assertTrue(Path(pdf).is_file())
 
     def test_manual_partial_jd_never_calls_writer(self):
         import json
