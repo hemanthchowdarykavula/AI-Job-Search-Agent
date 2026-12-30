@@ -256,7 +256,6 @@ def generate_resume(job,analysis,profile,output_dir="generated/resumes"):
     for exp in profile["experience"]:
         company_p=doc.add_paragraph();r=company_p.add_run(f"{exp['company']} | {exp.get('location','')}");r.bold=True;r=company_p.add_run(f"    {exp['dates']}");r.bold=True
         title_p=doc.add_paragraph();r=title_p.add_run(exp["title"]);r.bold=True
-        environment_p=doc.add_paragraph();r=environment_p.add_run("Environment: ");r.bold=True;environment_p.add_run(exp.get("environment",""))
         limits={"Fidelity Investments":8,"Cigna Healthcare":7,"Target Corporation":6}
         ranked=_rank(exp["evidence"],job.description,keys)[:limits.get(exp["company"],7)]
         first_bullet=None
@@ -309,3 +308,4 @@ def render_llm_resume(job, profile, generated, output_dir="generated/resumes"):
     timestamp=datetime.now(ZoneInfo("America/New_York")).strftime("%Y%m%d_%H%M%S")
     job_dir=root/f"{safe_name(job.company)}_{safe_name(job.title)}_{timestamp}";job_dir.mkdir(parents=True,exist_ok=True)
     path=job_dir/f"{stem}.docx";doc.save(path);return str(path)
+

@@ -350,7 +350,7 @@ def validate_docx_pdf_parity(docx_path: str, pdf_path: str | None) -> dict:
     )
 
     environment_footer_count = pdf_text.casefold().count("environment:")
-    environment_footers_match = environment_footer_count >= 3
+    environment_footers_match = environment_footer_count == 0
     skills_footer_removed = "skills:" not in pdf_text.casefold()
     pdf_font_match, pdf_fonts, substituted_fonts, pdf_font_fallback_used = _pdf_font_contract(pdf_path)
 
@@ -375,7 +375,7 @@ def validate_docx_pdf_parity(docx_path: str, pdf_path: str | None) -> dict:
             f"page content is too unbalanced/sparse (balance={balance}, minimum={MIN_PAGE_TEXT_BALANCE})"
         )
     if not environment_footers_match:
-        failures.append("expected compact Environment footers were not found for all employers")
+        failures.append("unexpected Environment footer found; employer footers must be omitted")
     if not skills_footer_removed:
         failures.append("legacy Skills employer footer is still present")
     if not pdf_font_match:
@@ -409,6 +409,7 @@ def validate_docx_pdf_parity(docx_path: str, pdf_path: str | None) -> dict:
         "page_balance_match": page_balance_match,
         "environment_footer_count": environment_footer_count,
         "environment_footers_match": environment_footers_match,
+        "environment_footers_removed": environment_footers_match,
         "skills_footer_removed": skills_footer_removed,
         "required_pdf_font_family": REQUIRED_PDF_FONT_FAMILY,
         "allowed_metric_fallback_font": ALLOWED_METRIC_FALLBACK_FONT,
@@ -421,3 +422,4 @@ def validate_docx_pdf_parity(docx_path: str, pdf_path: str | None) -> dict:
         "renderer": "libreoffice_headless",
         "source_artifact": "docx",
     }
+

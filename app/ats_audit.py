@@ -164,6 +164,10 @@ def _experience_sections(paragraphs):
             current = matched_company
             in_roles = False
             continue
+        if text.upper() in ("EDUCATION", "CERTIFICATIONS", "PUBLICATIONS", "PROJECTS"):
+            current = None
+            in_roles = False
+            continue
         if not current:
             continue
         if text.startswith("Environment:") or text.startswith("Skills:"):

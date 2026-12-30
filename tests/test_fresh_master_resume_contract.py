@@ -141,7 +141,7 @@ def test_tailoring_prompt_uses_master_historical_baseline_and_fidelity_jd():
     assert prompt["structure_contract"]["summary_min_words"] == 95
     assert prompt["structure_contract"]["summary_target_words"] == "100-140"
     assert prompt["structure_contract"]["summary_min_sentences"] == 4
-    assert prompt["structure_contract"]["employer_footer_label"] == "Environment"
+    assert prompt["structure_contract"]["employer_footer_label"] is None
     assert prompt["structure_contract"]["environment_paragraphs"] is False
 
 
@@ -254,7 +254,7 @@ def _assert_selective_bold_and_skill_headings_only(doc):
             elif seen_colon and text.strip():
                 assert not bool(run.bold)
 
-def test_renderer_reproduces_uploaded_word_format_contract_with_environment_footer(monkeypatch, tmp_path):
+def test_renderer_reproduces_uploaded_word_format_contract_without_environment_footer(monkeypatch, tmp_path):
     monkeypatch.setattr(formatter, "ROOT", tmp_path)
     monkeypatch.setattr(formatter, "WORD_FORMAT_PATH", formatter.WORD_FORMAT_PATH)
     job = SimpleNamespace(company="Example Company", title="Data Engineer")
@@ -267,7 +267,7 @@ def test_renderer_reproduces_uploaded_word_format_contract_with_environment_foot
     assert doc.paragraphs[0].text == "Hemanth Kavula"
     assert doc.paragraphs[1].text == "Senior Data Engineer"
     assert sum(p.text == "Roles & Responsibilities:" for p in doc.paragraphs) == 0
-    assert sum(p.text.startswith("Environment: ") for p in doc.paragraphs) == 3
+    assert sum(p.text.startswith("Environment: ") for p in doc.paragraphs) == 0
     assert sum(p.text.startswith("Skills: ") for p in doc.paragraphs) == 0
     assert not any(p.paragraph_format.page_break_before is True for p in doc.paragraphs)
     _assert_uploaded_master_headers(doc)
@@ -327,7 +327,7 @@ def _generated_payload(long_content=False):
     }
 
 
-def test_jd_tailored_renderer_keeps_word_format_and_environment_footers(monkeypatch, tmp_path):
+def test_jd_tailored_renderer_keeps_word_format_without_environment_footers(monkeypatch, tmp_path):
     monkeypatch.setattr(formatter, "ROOT", tmp_path)
     monkeypatch.setattr(formatter, "WORD_FORMAT_PATH", formatter.WORD_FORMAT_PATH)
     job = SimpleNamespace(company="Example Company", title="Senior Data Engineer")
@@ -336,7 +336,7 @@ def test_jd_tailored_renderer_keeps_word_format_and_environment_footers(monkeypa
     assert result["passed"], result["reasons"]
     doc = Document(path)
     text = "\n".join(p.text for p in doc.paragraphs)
-    assert "Environment: Python, SQL" in text
+    assert "Environment:" not in text
     assert "Skills: Python, SQL" not in text
     assert not any(p.paragraph_format.page_break_before is True for p in doc.paragraphs)
     _assert_uploaded_master_headers(doc)

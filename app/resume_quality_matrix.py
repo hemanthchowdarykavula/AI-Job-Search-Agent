@@ -67,7 +67,15 @@ central relevant competency in natural searchable terminology or approved equiva
 technology groups, the program independently matches supported terms in the PDF and source.
 A real listed technical skill can be fully searchable even if its professional use is partial.
 ATS partial means adjacent/transferable language that would only partially retrieve the competency;
-ATS missing means no meaningful searchable evidence. For qualifications, grade the actual required
+ATS missing means no meaningful searchable evidence. Before marking a row missing, actively check
+the actual PDF for a central related competency or a supported component of a compound criterion.
+For example, documented programming of data applications is partial for full-stack development
+but not proof of front-end/back-end work; cross-functional collaboration may partially address a
+compound team-collaboration duty but is not proof of Agile; data warehouse development is related
+to, but not proof of, operational maintenance. For a required experience duration, a shorter
+documented duration is partial, not full; a skill alone does not establish years. Explain the
+specific uncovered component. Never credit a vague association, or use the JD as evidence.
+For qualifications, grade the actual required
 education, dates or credential, not isolated words. Do not credit a generic word in an unrelated
 context. For generic duties such as analysis of computer programs, recognize concrete SQL query
 analysis/optimization, pipeline design and code development as relevant to the central competency;
@@ -358,6 +366,10 @@ partial, or missing. For skill/qualification use exact master evidence; for expe
 specific employer's original bullet and name that employer. Use a short literal contiguous quote.
 For partial evidence explain a truthful adjacent contribution, such as documented programmatic
 data validation as testing, or pipeline deployment automation as maintenance/deployment support.
+Before marking a criterion missing, examine the full candidate baseline for a concrete supported
+component or adjacent transferable responsibility; give a specific wording strategy for that
+component while identifying the genuinely absent elements. A full match must satisfy the whole
+criterion including any required duration, scope and technical components.
 Do not claim work that is not stated or reasonably entailed; a skills list is not proof of hands-on
 work. Assign the strongest appropriate employer domain (financial, healthcare, or retail) and give
 a concise natural wording strategy that translates the documented achievement into JD language
@@ -988,6 +1000,10 @@ def strong_match_anchors(audit, payload):
                     key = (loc["section"], loc.get("company"), loc.get("index"), loc.get("category"), norm(quote))
                     item = anchors.setdefault(key, {**loc, "quote": quote, "requirements": []})
                     item["requirements"].append({"id": row["id"], "dimension": dimension})
+                    # A full professional fit is supported by the entire project sentence,
+                    # not just a short keyword excerpt. Keep it intact on subsequent drafts.
+                    if dimension == "fit" and loc["section"] == "experience":
+                        item["preserve_full_bullet"] = True
     return list(anchors.values())
 
 
@@ -1001,6 +1017,24 @@ def preserve_strong_payload(payload, anchors):
     from copy import deepcopy
     out = deepcopy(payload)
     roles = {r["company"]: r for r in out.get("experience", [])}
+    # Protect complete full-fit project bullets, including cases where a model
+    # retained its quoted term but removed the context supporting professional fit.
+    whole = {}
+    for lock in anchors or []:
+        if lock.get("preserve_full_bullet"):
+            whole.setdefault(lock["company"], {})[lock["index"]] = lock["text"]
+    for company, protected in whole.items():
+        role = roles.get(company)
+        if not role:
+            continue
+        bullets = role["bullets"]
+        protected_texts = set(protected.values())
+        for idx, old in protected.items():
+            if old in bullets:
+                continue
+            slots = [i for i, bullet in enumerate(bullets) if bullet not in protected_texts]
+            if slots:
+                bullets[idx if idx in slots else slots[0]] = old
     for lock in anchors or []:
         quote, old = lock["quote"], lock["text"]
         if lock["section"] == "summary":
@@ -1014,8 +1048,10 @@ def preserve_strong_payload(payload, anchors):
             role = roles.get(lock["company"])
             if role and not any(grounded(quote, b) for b in role["bullets"]):
                 idx = lock["index"]
-                if 0 <= idx < len(role["bullets"]):
-                    role["bullets"][idx] = old
+                protected = set(whole.get(lock["company"], {}).values())
+                slots = [i for i, bullet in enumerate(role["bullets"]) if bullet not in protected]
+                if slots:
+                    role["bullets"][idx if idx in slots else slots[0]] = old
     return out
 
 
@@ -1052,8 +1088,11 @@ def revision_feedback(audit, previous_payload=None, error=None, *, source_plan=N
                 sorted(data.get("requirement_matrix",[]) or [],key=lambda r:-r["weight"])
                 if r.get("ats_match")!="full" or r.get("evidence_fit")!="full"]
 
+    ranked = gaps(audit)
+    actionable = [r for r in ranked if (r.get("source_opportunity") or {}).get("availability") in ("full","partial")]
     return {
-        "matrix_revision":True, "previous_ats_score":audit.get("internal_ats_score"),
+        "matrix_revision":True,
+        "actionable_supported_gaps":actionable, "previous_ats_score":audit.get("internal_ats_score"),
         "previous_job_fit":audit.get("recruiter_fit_score"),
         "missing_or_partial_requirements":audit.get("missing_jd_keywords", []),
         "experience_evidence_gaps":audit.get("experience_depth_gaps", []),
@@ -1074,5 +1113,5 @@ def revision_feedback(audit, previous_payload=None, error=None, *, source_plan=N
         "preserve_strong_fit":[r["id"] for r in audit.get("requirement_matrix",[]) if r.get("evidence_fit")=="full"],
         "protected_match_anchors":strong_match_anchors(audit, previous_payload),
         "latest_strong_match_regressions":strong_match_regressions(audit,last_audit) if last_audit else [],
-        "retry_instruction":"Make a genuinely different, gap-targeted rewrite. Before writing, compare the complete best and most recent requirement review reports and the pre-writing source plan. Preserve each full ATS match and each full fit match independently, including when the other dimension is partial. Retain the literal protected anchors in their own section and employer. Address every supported missing or partial criterion, highest weights first. A missing relevant requirement is a real gap, not a not-applicable item. Do not treat non-resume logistics as missing or insert them into the resume. Do not repeat a previous draft. Improve the weakest matrix criteria using only documented candidate evidence. Translate actual project duties into exact natural JD wording whenever accurate. Resolve every concrete writing issue, even when its requirement already scores full; preserve the original substantive evidence and metrics. Remove unsupported claims. Preserve valid existing matches. Use concise, specific domain-correct project narratives showing the action, technology, data, business purpose and actual outcome. Neither keyword stuffing nor fabricated experience is permitted.",
+        "retry_instruction":"Make a genuinely different, gap-targeted rewrite. Before writing, compare the complete best and most recent requirement review reports and the pre-writing source plan. Preserve each full ATS match and each full fit match independently, including when the other dimension is partial. Retain the literal protected anchors in their own section and employer, and keep complete protected full-fit project bullets unchanged. Address each actionable_supported_gaps entry explicitly: preserve strong content, map the missing or partially matched component to the best appropriate real source bullet or skill, and improve its clearly searchable wording and project context. Address every supported missing or partial criterion, highest weights first. A missing relevant requirement is a real gap, not a not-applicable item. Do not treat non-resume logistics as missing or insert them into the resume. Do not repeat a previous draft. Improve the weakest matrix criteria using only documented candidate evidence. Translate actual project duties into exact natural JD wording whenever accurate. Resolve every concrete writing issue, even when its requirement already scores full; preserve the original substantive evidence and metrics. Remove unsupported claims. Preserve valid existing matches. Use concise, specific domain-correct project narratives showing the action, technology, data, business purpose and actual outcome. Neither keyword stuffing nor fabricated experience is permitted.",
     }

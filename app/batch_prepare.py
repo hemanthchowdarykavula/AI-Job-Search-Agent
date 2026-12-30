@@ -230,9 +230,8 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
     job.matrix_source_only = True
     master = matrix_quality.master_for_job(job,load_master_resume())
     matrix = matrix_quality.extract_matrix(job, coverage_plan)
-    # First draft is JD-first: its writer gets the complete JD and full candidate
-    # baseline without an extra planning call that can prematurely narrow the
-    # search. After reviewing the actual PDF, plan targeted fixes if necessary.
+    # Plan every requirement before the first writer call. The full JD and
+    # candidate baseline remain authoritative; an unavailable planner is nonfatal.
     source_plan = []
     planned_matrix_signature = None
     generation_id = coverage_plan.get("manual_regeneration_id") or uuid.uuid4().hex
@@ -285,6 +284,7 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
         candidate["audit"] = result
 
     try:
+        ensure_revision_plan(matrix)
         for attempt in range(1, matrix_quality.MAX_ATTEMPTS+1):
             attempts = attempt
             print(f"FULL JD MATRIX | draft {attempt}/{matrix_quality.MAX_ATTEMPTS} | requirements={len(matrix)}", flush=True)
@@ -335,9 +335,8 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
                     planned_matrix_signature = None
                     for c in candidates:
                         review(c, matrix)
-                # Use the review to drive targeted revisions. This planning is
-                # optional and never holds the initial writer or independently
-                # validated artifact. Keep its diagnostics for every candidate.
+                # Refresh the plan if independent review expanded the matrix;
+                # keep its diagnostics for every candidate.
                 if not candidate["audit"].get("both_targets_met"):
                     ensure_revision_plan(matrix)
                 for c in candidates:

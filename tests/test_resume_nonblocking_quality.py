@@ -102,7 +102,7 @@ def test_three_page_pdf_is_rejected_by_hard_master_layout_contract(monkeypatch,t
     assert "exactly 2 pages" in result["reason"]
 
 
-def test_tailoring_prompt_uses_compact_master_like_structure_and_skills_footer():
+def test_tailoring_prompt_uses_compact_master_like_structure_without_skills_footer():
     job=SimpleNamespace(
         company="Example",
         title="Data Engineer",
@@ -126,7 +126,7 @@ def test_tailoring_prompt_uses_compact_master_like_structure_and_skills_footer()
     assert contract["fidelity_bullets"] == counts["Fidelity Investments"]
     assert contract["cigna_bullets"] == counts["Cigna Healthcare"]
     assert contract["target_bullets"] == counts["Target Corporation"]
-    assert contract["employer_footer_label"] == "Environment"
+    assert contract["employer_footer_label"] is None
     assert contract["environment_paragraphs"] is False
     assert contract["compact_master_like_layout"] is True
 

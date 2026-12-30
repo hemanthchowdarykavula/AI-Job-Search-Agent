@@ -354,8 +354,8 @@ def _exp(paragraphs):
     """Locate each employer block using the live uploaded master structure.
 
     The current master has company/location/date on one line, job title on the
-    next line, then bullets followed directly by the Environment footer. It has
-    no synthetic "Roles & Responsibilities:" paragraph.
+    next line, then bullets. The source template can contain a legacy footer;
+    generated documents must not. Stop at the next employer or Education.
     """
     master = load_master_resume()
     out = {}
@@ -374,9 +374,13 @@ def _exp(paragraphs):
             if _is_employer_footer(value):
                 footer = paragraph
                 break
+            if value.upper() == "EDUCATION" or any(
+                value.startswith(other["company"]) for other in master["experience"]
+            ):
+                break
             if value:
                 bullets.append(paragraph)
-        if len(bullets) != len(row["bullets"]) or footer is None:
+        if len(bullets) != len(row["bullets"]):
             raise RuntimeError(f"Word template experience structure mismatch for {company}")
         out[company] = {"header": paragraphs[header_index], "title": paragraphs[title_index], "bullets": bullets, "footer": footer}
     return out
@@ -522,10 +526,8 @@ def validate_master_format_contract(path, master=None, word_format=None, expecte
             for index, paragraph in enumerate(output_experience[company]["bullets"])
         ):
             reasons.append(company + "_bullet_format")
-        if _ppr(output_experience[company]["footer"]) != _ppr(source_experience[company]["footer"]):
-            reasons.append(company + "_environment_footer_format")
-        if not _text(output_experience[company]["footer"]).startswith("Environment: "):
-            reasons.append(company + "_environment_footer_label")
+        if output_experience[company]["footer"] is not None:
+            reasons.append(company + "_unexpected_employer_footer")
     return {
         "passed": not reasons,
         "reasons": list(dict.fromkeys(reasons)),
@@ -570,34 +572,20 @@ def _ensure_skill_rows(root, needed):
     ]
 
 
-def _footer_styles(source_layout):
-    source_footers = [x["footer"] for x in source_layout.values()]
-    bold = next((_rpr(p, True) for p in source_footers if _rpr(p, True) is not None), None)
-    normal = next((_rpr(p, False) for p in source_footers if _rpr(p, False) is not None), None)
-    return bold, normal
+def _remove_employer_footers(layout):
+    """Keep the uploaded template intact, but omit redundant generated footers."""
+    for employer in layout.values():
+        footer = employer.get("footer")
+        if footer is not None:
+            footer.getparent().remove(footer)
 
 
-def _write_skills_footer(paragraph, values, bold_style, normal_style):
-    values = [str(value).strip() for value in values or [] if str(value).strip()]
-    if not values:
-        raise RuntimeError("Employer environment technology list is empty")
-    _clear(paragraph)
-    _run(paragraph, "Environment", bold_style)
-    _run(paragraph, ": " + ", ".join(values), normal_style)
-
-
-def _master_mode_with_skills_footer(template, out):
+def _render_master_without_footers(template, out):
     master = load_master_resume()
     with zipfile.ZipFile(template) as archive:
         root = etree.fromstring(archive.read("word/document.xml"))
     _normalize_static_headers(root, master)
-    layout = _exp(_pt(root))
-    source_layout = _exp(_pt(_xml(template)))
-    footer_bold, footer_normal = _footer_styles(source_layout)
-    for row in master["experience"]:
-        text = str(row.get("environment") or "").strip()
-        values = [text] if text else []
-        _write_skills_footer(layout[row["company"]]["footer"], values, footer_bold, footer_normal)
+    _remove_employer_footers(_exp(_pt(root)))
     xml = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone="yes")
     _write_docx(template, out, xml)
     check = validate_master_format_contract(out, master, expected_summary_paragraphs=2)
@@ -613,7 +601,7 @@ def render_llm_resume(job, profile, generated, output_dir="generated/resumes"):
     template = _template(fmt)
     out = _out(job, output_dir)
     if generated.get("_master_mode"):
-        return _master_mode_with_skills_footer(template, out)
+        return _render_master_without_footers(template, out)
     master = load_master_resume()
     with zipfile.ZipFile(template) as archive:
         root = etree.fromstring(archive.read("word/document.xml"))
@@ -661,7 +649,6 @@ def render_llm_resume(job, profile, generated, output_dir="generated/resumes"):
     all_source_bullets = [paragraph for employer in source_layout.values() for paragraph in employer["bullets"]]
     bullet_normal = next((_rpr(p, False) for p in all_source_bullets if _rpr(p, False) is not None), None)
     bullet_bold = next((_rpr(p, True) for p in all_source_bullets if _rpr(p, True) is not None), None)
-    footer_bold, footer_normal = _footer_styles(source_layout)
     generated_by_company = {item.get("company"): item for item in generated.get("experience") or []}
     for row in master["experience"]:
         company = row["company"]
@@ -673,11 +660,7 @@ def render_llm_resume(job, profile, generated, output_dir="generated/resumes"):
             raise RuntimeError(f"{company} must contain exactly {len(row['bullets'])} bullets")
         for paragraph, text in zip(layout[company]["bullets"], bullets):
             _replace(paragraph, text, _emphasis(text, generated, 2), bullet_normal, bullet_bold)
-        skills_used = item.get("skills_used")
-        if not skills_used:
-            legacy = str(item.get("environment") or "").strip()
-            skills_used = [legacy] if legacy else []
-        _write_skills_footer(layout[company]["footer"], skills_used, footer_bold, footer_normal)
+    _remove_employer_footers(layout)
     xml = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone="yes")
     _write_docx(template, out, xml)
     check = validate_master_format_contract(out, master, fmt, expected_summary_paragraphs=1)

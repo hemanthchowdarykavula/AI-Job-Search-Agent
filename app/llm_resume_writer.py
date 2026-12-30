@@ -202,8 +202,8 @@ NO FABRICATION:
 - Technology names containing numbers such as SCD Type 2 or ADLS Gen2 are allowed.
 
 FORMAT / LAYOUT:
-- Preserve the master's visual structure downstream except for the approved summary update: render one substantial Professional Summary paragraph, then Technical Skills rows, three employers, compact Environment technology-only lines, and education.
-- Do not create prose Environment paragraphs. The renderer will display a compact Environment: technology-only line after each employer.
+- Preserve the master's visual structure downstream except for the approved summary update: render one substantial Professional Summary paragraph, then Technical Skills rows, three employers, and education. Omit employer Environment lines.
+- Do not create Environment paragraphs or employer skills footers. Keep skills_used as internal metadata only; important technologies belong in the top skills section and relevant experience bullets.
 - Keep the resume visually close to the master: one substantial summary paragraph, concise skills rows, compact bullets, no artificial page breaks, no bloated extra page.
 
 Return valid JSON only using this schema:
@@ -302,14 +302,10 @@ most relevant skill categories and technologies first. Prefer a single concise a
 business purpose sentence per bullet, about 20-35 words when possible; avoid repeated openings,
 generic responsibilities, walls of text and redundant tools. Keep documented accomplishments
 and measurable outcomes when relevant. Every employer bullet must describe a different
-achievement; do not repeat a project point after rewriting another bullet. Use one modeling
-term for synonymous SCD entries, and list only specific useful cloud services where the
-platform name is already in the category. Preserve chronological role order and two pages.
+achievement; do not repeat a project point after rewriting another bullet. Use one modeling term for synonymous SCD entries. Consolidate cloud platforms and services into one category per vendor, streaming into Big Data & Data Processing, ETL/orchestration into Data Integration & Orchestration, and validation into Data Quality & Governance. Avoid near-duplicate or one-item category fragments. List only specific useful cloud services where the platform name is already in the category. Preserve chronological role order and two pages.
 TARGET FIRST DRAFT: 95% ATS and 95% evidence-backed job fit wherever the verified history
 supports it. Before writing, study every scored requirement against the full job description and
-complete master resume. Do not wait for a supplemental evidence-planning pass. If a revision
-has an opportunity plan, use it as additional guidance, not a replacement for reading the
-whole JD and candidate baseline. Plan where each relevant competency appears in summary, skills,
+complete master resume. Use the pre-writing opportunity plan to target every full or partial documented match, if available, as additional guidance rather than a replacement for reading the whole JD and candidate baseline. Do not mistake adjacent evidence for full qualification. Plan where each relevant competency appears in summary, skills,
 or a specific employer bullet. Keep JD-relevant confirmed metrics (including scale, validation
 counts and performance gains) when the source gives them; do not drop evidence for vague phrasing.
 CRITICAL METRIC CONTRACT: retain a master bullet containing any quantified achievement
@@ -347,7 +343,7 @@ Return one JSON object only: {"summary":"one prose paragraph","skills":{"Categor
 "experience":[{"company":"exact master employer","bullets":["distinct rewritten achievement"],
 "skills_used":["concrete technologies named in final bullets"]}]}. Include each master employer
 in chronological order and exactly the supplied bullet count for that employer. No extra
-fields, explanations or scores. Keep an Environment technology-only footer through skills_used.
+fields, explanations or scores. Keep skills_used as internal metadata only; never display an Environment footer. Each important competency should be explicit in Technical Skills or the relevant project bullets.
 """
 
 def _matrix_revision_strategy(attempt, audit_feedback):
@@ -441,7 +437,7 @@ def build_prompt(job, profile=None, audit_feedback=None, coverage_plan=None):
             "add_gcp_category_when_fidelity_selects_gcp": cloud_modes.get("Fidelity Investments") == CLOUD_GCP,
             "new_fidelity_jd_tools_may_be_added": True,
             "avoid_redundant_categories": True,
-            "employer_footer_is_environment_technology_only": True,
+            "employer_footer_is_environment_technology_only": False,
         },
         "structure_contract": {
             "summary_paragraphs": 1,
@@ -453,7 +449,7 @@ def build_prompt(job, profile=None, audit_feedback=None, coverage_plan=None):
             "fidelity_bullets": experience_bullet_counts().get("Fidelity Investments", 0),
             "cigna_bullets": experience_bullet_counts().get("Cigna Healthcare", 0),
             "target_bullets": experience_bullet_counts().get("Target Corporation", 0),
-            "employer_footer_label": "Environment",
+            "employer_footer_label": None,
             "environment_paragraphs": False,
             "compact_master_like_layout": True,
         },
@@ -487,7 +483,7 @@ def build_prompt(job, profile=None, audit_feedback=None, coverage_plan=None):
         prompt["optimization_strategy"] = {
             "attempt":attempt, "ats_target":95, "job_fit_target":95, "mode":strategy,
             "approach":{
-                "first_pass":"Independently map the complete JD to the strongest achievements across all employers. Optimize the entire resume before returning the first draft.",
+                "first_pass":"Use the complete requirement matrix, full candidate baseline and prewrite source plan. Allocate each fully or partially supported requirement to its strongest factual achievement or skills category before writing, and verify every supported component appears naturally in the final draft. Optimize the entire resume before returning it.",
                 "targeted_patch":"Preserve the independently scored strong matches; repair all remaining supported gaps and writing defects, across as many applicable roles as necessary.",
                 "full_rewrite":"Rebuild the summary, skills and relevant bullets across every role using the original candidate baseline and the best/last independent audit. Preserve full matches and metrics. Avoid anchoring to the inadequate prior wording."
             }[strategy],
@@ -550,6 +546,7 @@ _TECH_CANONICAL_LABELS = {
     "kinesis": "Amazon Kinesis",
     "amazon kinesis": "Amazon Kinesis",
     "glue": "AWS Glue",
+    "glue data catalog": "AWS Glue Data Catalog",
     "emr": "Amazon EMR",
     "s3": "Amazon S3",
     "redshift": "Amazon Redshift",
@@ -1047,14 +1044,47 @@ def _assert_no_duplicate_technologies(skills: dict, experience: list[dict]) -> N
 def _regroup_matrix_skills(skills, master_skills):
     """Use known skill families, not arbitrary model-assigned headings.
 
-    The master provides the taxonomy for known tools. Unmapped but documented
-    skills can retain the adaptive heading used by the writer; the independent
-    review still checks their factual validity. Never insert a missing skill here.
+    Prefer canonical master categories for documented tools, route common
+    equivalent labels into those same categories, and keep genuine new families
+    only as a fallback. Never insert a missing skill here.
     """
     known = {}
     for category, values in master_skills.items():
         for value in values:
             known.setdefault(_canonical_technology_label(value).casefold(), category)
+    category_aliases = {
+        "distributed processing & streaming": "Big Data & Data Processing",
+        "big data & streaming": "Big Data & Data Processing",
+        "streaming": "Big Data & Data Processing",
+        "data transformation, orchestration & testing": "Data Integration & Orchestration",
+        "data warehousing & lakehouse": "Data Warehousing",
+        "data integration & etl": "Data Integration & Orchestration",
+        "data quality & testing": "Data Quality & Governance",
+        "aws": "Cloud Platforms (AWS)",
+        "microsoft azure": "Cloud Platforms (Azure)",
+        "azure": "Cloud Platforms (Azure)",
+        "gcp": "Cloud Platforms (GCP)",
+    }
+    def category_for(label, category):
+        key = label.casefold()
+        # Glue Catalog belongs next to Glue; retain the more specific provider family
+        # even if the older master filed it under governance.
+        if key == "aws glue data catalog":
+            return "Cloud Platforms (AWS)"
+        if key in known:
+            return known[key]
+        families = (
+            (r"\b(?:spark structured streaming|structured streaming|spark sql|stream processing|pyspark|cdc|change data capture)\b", "Big Data & Data Processing"),
+            (r"\b(?:data validation|data quality|data lineage|data governance|data reconciliation|data profiling)\b", "Data Quality & Governance"),
+            (r"\b(?:etl|elt|orchestration|data integration|pipeline design|data transformation)\b", "Data Integration & Orchestration"),
+            (r"\b(?:dimensional modeling|star schema|snowflake schema|slowly changing dimension[s]?|scd(?:\s+type)?\s*2)\b", "Data Modeling"),
+            (r"\b(?:medallion architecture|lakehouse|data warehousing|data warehouse)\b", "Data Warehousing"),
+            (r"\b(?:aws|amazon web services|amazon (?:s3|emr|redshift|kinesis)|glue data catalog)\b", "Cloud Platforms (AWS)"),
+            (r"\b(?:azure|adls gen2)\b", "Cloud Platforms (Azure)"),
+            (r"\b(?:gcp|google cloud|bigquery)\b", "Cloud Platforms (GCP)"),
+        )
+        return next((target for pattern,target in families if re.search(pattern,key)), category_aliases.get(category.casefold(),category))
+
     out, emitted = {}, set()
     for category, values in skills.items():
         for value in values:
@@ -1062,7 +1092,12 @@ def _regroup_matrix_skills(skills, master_skills):
             key = label.casefold()
             if key in emitted:
                 continue
-            target = known.get(key, category)
+            target = category_for(label, category)
+            # Normalize provider aliases even when the model used a broader heading.
+            if target == "Cloud Platforms (Azure)":
+                target = "Cloud Platforms (Microsoft Azure)"
+            if target == "Cloud Platforms (AWS)":
+                target = "Cloud Platforms (Amazon Web Services / AWS)"
             out.setdefault(target, []).append(label)
             emitted.add(key)
     return out
@@ -1295,7 +1330,7 @@ def generate_with_llm(job, profile=None, audit_feedback=None, coverage_plan=None
             "best_previous_draft). Omit unchanged summary and skills. Replace only bullets needed "
             "to cover the strongest verified missing or partial requirements, fix unsupported claims, "
             "or resolve specific actionable writing issues while preserving the underlying verified evidence. "
-            "Never add/delete/reorder bullets, alter fixed history, or rewrite unrelated strong bullets. Keep each protected_match_anchors quote within its original section and employer. "
+            "Never add/delete/reorder bullets, alter fixed history, or rewrite unrelated strong bullets. Keep each protected_match_anchors quote within its original section and employer, including the complete original bullet when preserve_full_bullet is true. Improve unprotected relevant bullets, summary and skill groups for actionable_supported_gaps. "
             "Preserve every full match; use actual project context, not keywords alone. "
             "Use only verified master evidence. Return only the patch object."
         )

@@ -105,6 +105,81 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(_regroup_matrix_skills(generated,source),{
             "Languages":["Python"],"Platforms":["Snowflake"],"Visualization":["Power BI"]})
 
+    def test_fragmented_capital_one_style_groups_are_consolidated(self):
+        from app.llm_resume_writer import _regroup_matrix_skills, _compact_matrix_skills
+        from app.master_resume import load_master_resume
+        generated = {
+            "Distributed Processing & Streaming": ["Spark Structured Streaming"],
+            "Big Data & Data Processing": ["Apache Spark", "PySpark"],
+            "Microsoft Azure": ["Microsoft Azure"],
+            "Cloud Platforms (Azure)": ["Azure Data Factory", "ADLS Gen2"],
+            "AWS": ["Glue Data Catalog"],
+            "Cloud Platforms (AWS)": ["AWS Glue", "AWS Glue Data Catalog"],
+            "Data Transformation, Orchestration & Testing": ["ETL Pipeline Design", "Data Validation"],
+            "Data Integration & Orchestration": ["dbt", "Apache Airflow"],
+            "Data Quality & Governance": ["Great Expectations"],
+            "Data Warehousing & Lakehouse": ["Medallion Architecture", "Slowly Changing Dimensions (SCD Type 2)"],
+            "Data Modeling": ["Dimensional Modeling"],
+            "Data Warehousing": ["Snowflake"],
+        }
+        grouped = _compact_matrix_skills(_regroup_matrix_skills(generated,load_master_resume()["skills"]))
+        self.assertEqual(len(grouped),7)
+        self.assertEqual(grouped["Big Data & Data Processing"],["Spark Structured Streaming","Apache Spark","PySpark"])
+        self.assertEqual(grouped["Cloud Platforms (Microsoft Azure)"],["Azure Data Factory","ADLS Gen2"])
+        self.assertEqual(grouped["Cloud Platforms (Amazon Web Services / AWS)"],["AWS Glue Data Catalog","AWS Glue"])
+        self.assertIn("ETL Pipeline Design",grouped["Data Integration & Orchestration"])
+        self.assertIn("Data Validation",grouped["Data Quality & Governance"])
+        self.assertIn("Slowly Changing Dimensions (SCD Type 2)",grouped["Data Modeling"])
+
+    def test_full_fit_protects_entire_project_context_not_just_keyword(self):
+        source = "Validated financial transaction pipelines against reconciliation rules."
+        prior = {"skills":{},"summary":"","experience":[{"company":"Finance","bullets":[source,"Other work"]}]}
+        review = {"requirement_matrix":[{"id":"R01","type":"experience","label":"Reconciliation",
+            "ats_match":"full","evidence_fit":"full","pdf_evidence":"financial transaction pipelines","employer":"Finance"}]}
+        changed = {"skills":{},"summary":"","experience":[{"company":"Finance","bullets":[
+            "Created financial transaction pipelines.","Improved other work"]}]}
+        repaired=m.preserve_strong_payload(changed,m.strong_match_anchors(review,prior))
+        self.assertEqual(repaired["experience"][0]["bullets"],[source,"Improved other work"])
+
+    def test_generated_docx_has_no_footers_and_preserves_all_employer_bullets(self):
+        from app import reference_resume_formatter as formatter
+        from app.master_resume import master_resume_payload, load_master_resume
+        from app.ats_audit import _experience_bullets
+        from docx import Document
+        master=load_master_resume()
+        with tempfile.TemporaryDirectory() as folder, patch.object(formatter,"ROOT",Path(folder)):
+            for master_mode in (True, False):
+                payload=master_resume_payload()
+                payload["_master_mode"]=master_mode
+                if not master_mode:
+                    payload["summary"]="Experienced data engineer building reliable data systems."
+                path=formatter.render_llm_resume(SimpleNamespace(company="Example",title="Data Engineer",matrix_source_only=True),{},payload,output_dir="resumes")
+                doc=Document(path)
+                self.assertTrue(formatter.validate_master_format_contract(path)["passed"])
+                self.assertFalse(any(p.text.startswith(("Environment:","Skills:")) for p in doc.paragraphs))
+                actual=_experience_bullets(doc.paragraphs)
+                self.assertEqual({k:len(v) for k,v in actual.items()},
+                    {r["company"]:len(r["bullets"]) for r in master["experience"]})
+
+    def test_pdf_validator_rejects_environment_footer(self):
+        from app import pdf_export
+        pages=["Professional Summary Technical Skills Professional Experience Fidelity Investments",
+               "Cigna Healthcare Target Corporation Education"]
+        sections=["PROFESSIONAL SUMMARY","TECHNICAL SKILLS","PROFESSIONAL EXPERIENCE","EDUCATION"]
+        with tempfile.TemporaryDirectory() as folder:
+            pdf=Path(folder)/"resume.pdf";pdf.write_bytes(b"test")
+            with patch.object(pdf_export,"validate_experience_start_rule",return_value={"passed":True}), \
+                 patch.object(pdf_export,"_docx_signature",return_value={"paragraphs":sections,"sections":sections}), \
+                 patch.object(pdf_export,"_pdf_pages_text",return_value=pages), \
+                 patch.object(pdf_export,"_pdf_font_contract",return_value=(True,["Calibri"],[],False)):
+                clean=pdf_export.validate_docx_pdf_parity("test.docx",str(pdf))
+                self.assertTrue(clean["passed"],clean["reason"])
+                self.assertTrue(clean["environment_footers_removed"])
+                pages[1]+=" Environment: AWS"
+                invalid=pdf_export.validate_docx_pdf_parity("test.docx",str(pdf))
+                self.assertFalse(invalid["passed"])
+                self.assertIn("unexpected Environment footer",invalid["reason"])
+
     def test_full_matrix_penalizes_required_missing_but_or_is_one_criterion(self):
         a=self.grade(findings())
         self.assertEqual(a["requirements_evaluated"],4)
@@ -419,7 +494,7 @@ class OptimizationTests(unittest.TestCase):
                 if expected_attempts==3:
                     self.assertEqual(history[1]["status"],"DUPLICATE_DRAFT")
 
-    def test_jd_first_writer_runs_even_if_later_revision_planner_fails(self):
+    def test_jd_first_writer_runs_even_if_prewrite_planner_fails(self):
         with tempfile.TemporaryDirectory() as folder:
             d=Path(folder)
             events=[]
@@ -450,7 +525,7 @@ class OptimizationTests(unittest.TestCase):
                  patch.object(batch,"validate_docx_pdf_parity",return_value={"passed":True}), \
                  patch.object(batch,"DRAFT_RESUME_DIR",str(d/"temporary")):
                 path,pdf,a,_,_=batch._prepare_matrix_resume(job,{}, {})
-            self.assertEqual(events,["writer","planner","writer"])
+            self.assertEqual(events,["planner","writer","writer"])
             self.assertTrue(a["both_targets_met"])
             self.assertTrue(Path(pdf).is_file())
 
