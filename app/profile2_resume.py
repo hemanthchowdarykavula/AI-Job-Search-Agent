@@ -319,7 +319,7 @@ def _llm_full_resume(raw, base, terms, *, attempt=1, feedback=None, source_requi
         "Never add a tool to work experience solely because the JD requests it or because it is listed as a general skill. "
         "Keep every bullet in its source position, anchored to the actual task; each is a concise engineering sentence. "
         "Do not mix cloud providers or AI-era technologies in an employer unless established in that actual employer's source. "
-        "Use the supplied coverage plan and factual evidence map as guidance, not as permission to invent qualifications. "
+        "Use the supplied coverage plan and factual evidence map as guidance, not as permission to invent qualifications. Candidate-declared general skills can be listed in Technical Skills without an employer bullet or additional evidence, but do not infer employer usage, duration, certification or achievement. "
         "Rewrite the summary and current role meaningfully; retain strong existing content and avoid repetitive wording. "
         "The profile is scored against both 95 percent targets; improve supported missing terms using feedback. "
         "Return valid JSON with summary (single paragraph close to master length), skills (original category names and proposed verified technical terms), "
@@ -637,7 +637,8 @@ def _render_validated(path, profile, emphasis):
 
 
 def prepare_profile2_resume(raw, artifact_dir, *, use_llm=True):
-    base=load_base()
+    from app.declared_skills import overlay
+    base=overlay(load_base(),raw.get("description",""),"profile2",lambda term,text:_match_term(text,term))
     if not raw.get("description_complete"):
         err="The full job description is required before tailoring."
         return {"next_action":"HOLD_INCOMPLETE_JD","error":err,"ats_audit":{"generation_attempts":0,"error":err}}

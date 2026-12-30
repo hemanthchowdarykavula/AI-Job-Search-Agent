@@ -78,6 +78,19 @@ def page():
 def listing():
     return manual.as_profile2(manual.api_list)
 
+@router.get("/api/manual-links/declared-skills")
+def declared_skills():
+    return manual.as_profile2(manual.api_declared_skills)
+
+@router.post("/api/manual-links/declared-skills")
+def save_declared_skills(body: manual.DeclaredSkillInput):
+    return manual.as_profile2(manual.api_save_declared_skills,body)
+
+@router.post("/api/manual-links/declared-skills/remove")
+def remove_declared_skill(body: manual.RemoveDeclaredSkillInput):
+    return manual.as_profile2(manual.api_remove_declared_skill,body)
+
+
 @router.post("/api/manual-links")
 def add(body: manual.LinksInput, background_tasks: BackgroundTasks):
     try:
@@ -139,3 +152,4 @@ def resume(key: str):
     result=manual.as_profile2(manual.manual_resume,key)
     result.headers["Cache-Control"]="no-store"
     return result
+

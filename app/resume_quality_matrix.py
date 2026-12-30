@@ -335,8 +335,8 @@ def master_for_job(job, master):
     """Use relevant, explicitly recorded general candidate skills, separately
     from the unchanged uploaded master and employment history.
     """
-    from copy import deepcopy
-    out = deepcopy(master)
+    from app.declared_skills import overlay
+    out = overlay(master,getattr(job,"description",""),"primary",lambda term,text:group_match([term],text))
     path = Path(__file__).resolve().parents[1] / "data" / "resume_supplemental_evidence.json"
     if not path.is_file():
         return out

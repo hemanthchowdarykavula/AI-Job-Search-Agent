@@ -319,6 +319,15 @@ class LinksInput(BaseModel):
     links: list[str] | str
 
 
+class DeclaredSkillInput(BaseModel):
+    category: str
+    skills: list[str]
+    attested: bool = False
+
+class RemoveDeclaredSkillInput(BaseModel):
+    value: str
+
+
 class ManualEdit(BaseModel):
     url: str | None = None
     company: str | None = None
@@ -1356,6 +1365,42 @@ def api_list():
     }
 
 
+def _declared_skills_profile():
+    return "profile2" if _profile2.get() else "primary"
+
+@router.get("/api/manual-links/declared-skills")
+def api_declared_skills():
+    from app import declared_skills as registry
+    from app.resume_quality_matrix import group_match
+    if _profile2.get():
+        from app.profile2_resume import load_base
+        master=load_base()
+    else:
+        from app.master_resume import load_master_resume
+        master=load_master_resume()
+    saved=registry.read(_declared_skills_profile(),STATE_DIR)
+    jobs=sorted(_load_state()["jobs"].values(),key=lambda row:row.get("updated_at") or "",reverse=True)[:20]
+    return {"skills":saved,
+            "categories":list(dict.fromkeys([*master.get("skills",{}),*registry.CATEGORIES])),
+            "suggestions":registry.suggestions(jobs,master,saved,lambda term,text:group_match([term],text))}
+
+@router.post("/api/manual-links/declared-skills")
+def api_save_declared_skills(body: DeclaredSkillInput):
+    from app import declared_skills as registry
+    try:
+        registry.save(_declared_skills_profile(),body.category,body.skills,
+                      attested=body.attested,state_dir=STATE_DIR)
+    except ValueError as exc:
+        raise HTTPException(400,str(exc)) from None
+    return api_declared_skills()
+
+@router.post("/api/manual-links/declared-skills/remove")
+def api_remove_declared_skill(body: RemoveDeclaredSkillInput):
+    from app import declared_skills as registry
+    registry.remove(_declared_skills_profile(),body.value,state_dir=STATE_DIR)
+    return api_declared_skills()
+
+
 @router.post("/api/manual-links")
 def api_add(body: LinksInput, background_tasks: BackgroundTasks):
     try:
@@ -1594,6 +1639,11 @@ textarea:focus{border-color:#4b8bf0;box-shadow:0 0 0 3px rgba(75,139,240,.13)}
   .actions .menuWrap{width:100%}.actions .menuWrap>.btn{width:100%}.actions>.btn,.actions>.badge,.actions .menuWrap>.btn{height:36px}
   .menu{left:0;right:auto;top:40px}.attentionRow .actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));width:100%}.processingPill{margin-left:0}.pipeline{padding-bottom:2px}.footerNote{text-align:left}
 }
+
+#mySkillPanel{margin-bottom:16px}#mySkillPanel label{display:block;margin:8px 0;color:var(--muted)}
+#mySkillPanel .skillSelect{width:100%;background:var(--panel2);color:var(--text);border:1px solid var(--line);padding:8px;border-radius:6px}
+#mySkillPanel textarea{min-height:54px}.skillChips{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+.skillSubhead{font-weight:700;margin:12px 0 4px}.skillChips .btn{height:auto;min-height:28px;white-space:normal;padding:5px 9px}
 </style>
 </head>
 <body>
@@ -1638,6 +1688,20 @@ textarea:focus{border-color:#4b8bf0;box-shadow:0 0 0 3px rgba(75,139,240,.13)}
       </div>
     </section>
 
+    <details class="entry" id="mySkillPanel">
+      <summary class="entryTitle" style="cursor:pointer">My technical skills <span id="mySkillCount" class="entryHint"></span></summary>
+      <p class="entryHint">Save skills you know once. Relevant saved skills are automatically added to future tailored resumes without requiring an employer project reference.</p>
+      <label for="mySkillCategory">Skill category</label>
+      <select id="mySkillCategory" class="skillSelect"></select>
+      <label for="mySkillInput">Skills to add (comma-separated or one per line)</label>
+      <textarea id="mySkillInput" rows="2" placeholder="e.g. Apache Flink, Apache Iceberg"></textarea>
+      <div class="toolbar"><label class="skillConfirm"><input id="mySkillAttested" type="checkbox"> I know or have used these skills.</label><button class="btn primary" id="mySkillSave" type="button">Save skills</button></div>
+      <div id="mySkillFeedback" class="entryHint" role="status"></div>
+      <div class="skillSubhead">Saved skills</div><div id="mySavedSkills" class="skillChips"></div>
+      <div class="skillSubhead">Skills requested by your submitted jobs</div><div class="entryHint">Suggestions are not automatically added. Select skills you know to save them.</div>
+      <div id="mySkillSuggestions" class="skillChips"></div>
+    </details>
+
     <section class="stats">
       <div class="stat"><span>Submitted</span><b id="total">0</b></div>
       <div class="stat"><span>Ready</span><b id="ready">0</b></div>
@@ -1668,6 +1732,37 @@ textarea:focus{border-color:#4b8bf0;box-shadow:0 0 0 3px rgba(75,139,240,.13)}
 <script>
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 let rows=[],attentionRows=[],processingRows=[],selectedDate=null;
+const skillPanel=document.getElementById("mySkillPanel"),skillCategory=document.getElementById("mySkillCategory"),
+ skillInput=document.getElementById("mySkillInput"),skillAttested=document.getElementById("mySkillAttested"),
+ skillSave=document.getElementById("mySkillSave"),skillFeedback=document.getElementById("mySkillFeedback");
+function renderDeclaredSkills(d){
+  const previous=skillCategory.value;
+  skillCategory.innerHTML=(d.categories||[]).map(c=>'<option value="'+esc(c)+'">'+esc(c)+'</option>').join("");
+  if((d.categories||[]).includes(previous))skillCategory.value=previous;
+  document.getElementById("mySkillCount").textContent=(d.skills||[]).length+" saved";
+  document.getElementById("mySavedSkills").innerHTML=(d.skills||[]).map(r=>'<button type="button" class="btn" title="Remove saved skill" data-remove-skill="'+esc(r.value)+'">'+esc(r.value)+' ×</button>').join("")||'<span class="entryHint">No additional declared skills saved.</span>';
+  document.getElementById("mySkillSuggestions").innerHTML=(d.suggestions||[]).map(r=>'<button type="button" class="btn" title="Suggested by '+esc(r.job)+'" data-suggest-skill="'+esc(r.value)+'">+ '+esc(r.value)+'</button>').join("")||'<span class="entryHint">No additional suggestions available.</span>';
+}
+async function declaredSkillsRequest(path="",body=null){
+  const r=await fetch("/api/manual-links/declared-skills"+path,body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{cache:"no-store"});
+  const data=await r.json();
+  if(!r.ok)throw new Error(data.detail||"Could not update skills");
+  renderDeclaredSkills(data);
+}
+skillPanel.addEventListener("toggle",()=>{if(skillPanel.open)declaredSkillsRequest().catch(e=>skillFeedback.textContent=e.message)});
+skillSave.onclick=async()=>{
+  const skills=skillInput.value.split(/[,\n]+/).map(s=>s.trim()).filter(Boolean);
+  if(!skills.length){skillFeedback.textContent="Enter at least one skill.";return}
+  if(!skillAttested.checked){skillFeedback.textContent="Confirm these are skills you know.";return}
+  skillSave.disabled=true;
+  try{await declaredSkillsRequest("",{category:skillCategory.value,skills,attested:true});skillInput.value="";skillAttested.checked=false;skillFeedback.textContent="Saved. Relevant skills will be used for future generations and regenerations."}
+  catch(e){skillFeedback.textContent=e.message}finally{skillSave.disabled=false}
+};
+skillPanel.addEventListener("click",async e=>{
+  const suggest=e.target.closest("[data-suggest-skill]"),remove=e.target.closest("[data-remove-skill]");
+  if(suggest){const selected=skillInput.value.split(/[,\n]+/).map(s=>s.trim()).filter(Boolean);if(!selected.includes(suggest.dataset.suggestSkill))selected.push(suggest.dataset.suggestSkill);skillInput.value=selected.join(", ");skillAttested.checked=false}
+  if(remove){try{await declaredSkillsRequest("/remove",{value:remove.dataset.removeSkill});skillFeedback.textContent="Removed from additional saved skills."}catch(err){skillFeedback.textContent=err.message}}
+});
 function nice(v){let d=new Date(v);return!v||isNaN(d)?"—":d.toLocaleString([],{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"})}
 function dateKey(v){
   if(!v)return "";
