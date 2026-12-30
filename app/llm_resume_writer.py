@@ -296,7 +296,10 @@ of every tool. Put the most relevant verified achievements first within every em
 most relevant skill categories and technologies first. Prefer a single concise action-method-
 business purpose sentence per bullet, about 20-35 words when possible; avoid repeated openings,
 generic responsibilities, walls of text and redundant tools. Keep documented accomplishments
-and measurable outcomes when relevant. Preserve chronological role order and the two-page format.
+and measurable outcomes when relevant. Every employer bullet must describe a different
+achievement; do not repeat a project point after rewriting another bullet. Use one modeling
+term for synonymous SCD entries, and list only specific useful cloud services where the
+platform name is already in the category. Preserve chronological role order and two pages.
 TARGET FIRST DRAFT: 95% ATS and 95% evidence-backed job fit wherever the verified history
 supports it. Before writing, study every scored requirement against the full job description and
 complete master resume. Do not wait for a supplemental evidence-planning pass. If a revision
@@ -668,7 +671,89 @@ def _skills_used_from_bullets(bullets: list[str], normalized_skills: dict) -> li
     return _merge_unique_technologies(found)[:14]
 
 
-def _normalize_experience(raw_experience, normalized_skills: dict) -> list[dict]:
+def _bullet_key(value):
+    return " ".join(re.findall(r"[a-z0-9]+", str(value or "").casefold()))
+
+
+def _same_achievement(left, right):
+    """Guard against exact duplicates and almost-identical paraphrases."""
+    from difflib import SequenceMatcher
+    a,b = _bullet_key(left),_bullet_key(right)
+    if a==b:
+        return True
+    aw,bw = set(a.split()),set(b.split())
+    if not aw or not bw:
+        return False
+    return (len(aw & bw)/len(aw | bw) >= .87 and
+            SequenceMatcher(None,a,b,autojunk=False).ratio() >= .81)
+
+
+def _repair_role_bullets(bullets, original, expected):
+    """Preserve strong unique generated bullets and restore distinct master work
+    after any same-index historical fallback. Never duplicate to fill a slot.
+    """
+    kept = []
+    for value in bullets:
+        text = re.sub(r"\s+([,.;:!?])",r"\1",str(value).strip())
+        if text and not any(_same_achievement(text,b) for b in kept):
+            kept.append(text)
+        if len(kept)==expected:
+            return kept
+    # Rank unused original achievements by least overlap with retained bullets
+    # so we restore missing projects instead of repeating a paraphrase.
+    def overlap(value):
+        terms=set(_bullet_key(value).split())
+        return max((len(terms & set(_bullet_key(b).split()))/
+                    max(1,len(terms | set(_bullet_key(b).split()))) for b in kept),default=0)
+    candidates = list(original)
+    while len(kept)<expected:
+        candidates=[x for x in candidates if not any(_same_achievement(x,b) for b in kept)]
+        if not candidates:
+            # The user-authoritative original has the exact role bullet count.
+            # Prefer its complete distinct history to a fabricated or duplicate bullet.
+            if len(original)==expected and len({_bullet_key(b) for b in original})==expected:
+                return list(original)
+            raise RuntimeError("Cannot create a distinct complete role without invented achievements")
+        fallback=min(candidates,key=overlap)
+        kept.append(fallback);candidates.remove(fallback)
+    return kept
+
+
+def _compact_matrix_skills(skills):
+    """Remove redundant category-name platform entries and consolidate aliases.
+    Specific capabilities (including SCD types) remain explicit and searchable.
+    """
+    out = {k:list(v) for k,v in skills.items()}
+    generic_platform = {
+        CLOUD_AWS:{"aws","amazon web services"},
+        CLOUD_AZURE:{"azure","microsoft azure"},
+        CLOUD_GCP:{"gcp","google cloud","google cloud platform","google cloud platform (gcp)"}
+    }
+    for category, values in list(out.items()):
+        for family, aliases in generic_platform.items():
+            if _category_matches(category,family) and len(values)>1:
+                # A heading containing the platform name is already searchable.
+                if family==CLOUD_AWS and not re.search(r"\baws\b|amazon web services",category,re.I):
+                    continue
+                if family==CLOUD_AZURE and "azure" not in category.casefold():
+                    continue
+                if family==CLOUD_GCP and not re.search(r"\bgcp\b|google cloud",category,re.I):
+                    continue
+                useful=[v for v in values if v.casefold() not in aliases]
+                if useful:
+                    values=useful
+        out[category]=values
+    general = {"scd","slowly changing dimensions","slowly changing dimension","slowly changing dimensions (scd)"}
+    type2 = {"scd2","scd type 2","scd type ii","scd type-2","slowly changing dimensions (scd type 2)","slowly changing dimension type 2"}
+    chosen = next((k for k,values in out.items() if any(v.casefold() in type2 for v in values)),None)
+    if chosen is not None:
+        for k,values in out.items():
+            out[k]=[v for v in values if v.casefold() not in general|type2]
+        out[chosen].append("Slowly Changing Dimensions (SCD Type 2)")
+    return {k:v for k,v in out.items() if v}
+
+
+def _normalize_experience(raw_experience, normalized_skills: dict, *, matrix_mode=False) -> list[dict]:
     master = load_master_resume()
     source = {
         str(item.get("company") or ""): deepcopy(item)
@@ -703,6 +788,9 @@ def _normalize_experience(raw_experience, normalized_skills: dict) -> list[dict]
                     else bullet
                     for index, bullet in enumerate(bullets)
                 ]
+
+        if matrix_mode:
+            bullets = _repair_role_bullets(bullets,master_row["bullets"],expected_count)
 
         normalized = {
             "company": company,
@@ -871,6 +959,7 @@ def _normalize_generated_resume(result: dict, job, *, matrix_mode=False) -> dict
     normalized["experience"] = _normalize_experience(
         normalized.get("experience"),
         provisional_skills,
+        matrix_mode=matrix_mode,
     )
 
     # Now derive/reconcile Technical Skills from the complete final resume.
@@ -879,6 +968,8 @@ def _normalize_generated_resume(result: dict, job, *, matrix_mode=False) -> dict
         normalized["experience"],
         description,
     )
+    if matrix_mode:
+        normalized["skills"] = _compact_matrix_skills(normalized["skills"])
     _assert_no_duplicate_technologies(
         normalized["skills"],
         normalized["experience"],

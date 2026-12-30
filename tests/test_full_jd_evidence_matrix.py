@@ -488,6 +488,31 @@ class OptimizationTests(unittest.TestCase):
         self.assertEqual(m.source_utilization(a,plan)["source_utilization_score"],100)
         self.assertLess(a["recruiter_fit_score"],95)
 
+    def test_normalization_replaces_duplicate_bullet_with_distinct_original_work(self):
+        from app.llm_resume_writer import _repair_role_bullets
+        source=["Designed pipelines for claims data.","Developed healthcare streaming pipelines with Event Hub.",
+                "Optimized Spark workloads and cluster configurations, reducing processing time."]
+        generated=[source[0],source[2].replace(","," ,"),source[2]]
+        repaired=_repair_role_bullets(generated,source,3)
+        self.assertEqual(len(repaired),3)
+        self.assertEqual(len(set(repaired)),3)
+        self.assertIn(source[1],repaired)
+        self.assertIn(source[2],repaired)
+        self.assertIn(source[0],repaired)
+        self.assertFalse(any(" ," in b for b in repaired))
+
+    def test_skill_cleanup_removes_platform_and_scd_duplicates(self):
+        from app.llm_resume_writer import _compact_matrix_skills
+        s={"AWS":["AWS Glue","Amazon EMR","AWS"],"Azure":["Azure Data Factory","Microsoft Azure"],
+           "Data Warehouse & Modeling":["Star Schema","SCD Type 2"],"Data Modeling":["Slowly Changing Dimensions"],
+           "Programming":["Python"]}
+        result=_compact_matrix_skills(s)
+        self.assertEqual(result["AWS"],["AWS Glue","Amazon EMR"])
+        self.assertEqual(result["Azure"],["Azure Data Factory"])
+        self.assertNotIn("Data Modeling",result)
+        self.assertIn("Slowly Changing Dimensions (SCD Type 2)",result["Data Warehouse & Modeling"])
+        self.assertEqual(result["Programming"],["Python"])
+
     def test_short_recruiter_summary_contract_is_matrix_only(self):
         from app.llm_resume_writer import _summary_contract_violations
         summary=("Senior Data Engineer develops reliable financial data processing applications using Python and SQL. "
