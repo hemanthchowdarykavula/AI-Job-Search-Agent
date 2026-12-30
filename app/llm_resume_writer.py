@@ -312,6 +312,13 @@ has an opportunity plan, use it as additional guidance, not a replacement for re
 whole JD and candidate baseline. Plan where each relevant competency appears in summary, skills,
 or a specific employer bullet. Keep JD-relevant confirmed metrics (including scale, validation
 counts and performance gains) when the source gives them; do not drop evidence for vague phrasing.
+CRITICAL METRIC CONTRACT: retain a master bullet containing any quantified achievement
+VERBATIM, including wording, numbers and punctuation. This applies to percentages, counts, scale,
+latency and durations. Never rewrite a numeric bullet, even if the numbers stay identical.
+Only non-quantified bullets may be rewritten freely from documented work. Do not add a new
+numerical claim to a rewritten bullet; if the best adaptation needs new wording, use a qualitative
+description of the actual work rather than moving the metric to a new sentence. The renderer's
+metric validator requires the original complete bullet, not just the original number.
 Prioritize required/core duties; express the actual competency with recognizable JD words where
 semantically accurate, deliberately distinguishing software programming, design, analysis,
 testing, debugging, installation and maintenance, and requirements collaboration. Do not hide
@@ -750,9 +757,36 @@ def _repair_role_bullets(bullets, original, expected):
     """Preserve strong unique generated bullets and restore distinct master work
     after any same-index historical fallback. Never duplicate to fill a slot.
     """
+    # The shared ATS gate accepts numerical outcomes only in a complete,
+    # verbatim source bullet. A faithful paraphrase can otherwise be rejected
+    # before independent scoring. Restore the exact original when the metric
+    # and content clearly correspond; do not carry the number into new text.
+    from app.ats_audit import _metric_tokens, _norm as audit_norm
+    source_by_text={audit_norm(b):b for b in original}
+    measured=[(b,set(_metric_tokens(b)),set(_bullet_key(b).split())) for b in original if _metric_tokens(b)]
     kept = []
     for value in bullets:
-        text = re.sub(r"\s+([,.;:!?])",r"\1",str(value).strip())
+        raw=str(value).strip()
+        metrics=set(_metric_tokens(raw))
+        if metrics:
+            if audit_norm(raw) in source_by_text:
+                text=source_by_text[audit_norm(raw)]
+            else:
+                terms=set(_bullet_key(raw).split())
+                matches=[]
+                for source,source_metrics,source_terms in measured:
+                    overlap=len(terms & source_terms)/max(1,len(terms | source_terms))
+                    if metrics <= source_metrics and overlap >= .35:
+                        matches.append((overlap,source))
+                # Only use an existing, same-employer claim. Ambiguous or
+                # invented numbers are discarded, and a distinct source
+                # achievement fills the slot below.
+                matches.sort(key=lambda pair:-pair[0])
+                if not matches or (len(matches)>1 and matches[0][0]-matches[1][0]<.05):
+                    continue
+                text=matches[0][1]
+        else:
+            text=re.sub(r"\s+([,.;:!?])",r"\1",raw)
         if text and not any(_same_achievement(text,b) for b in kept):
             kept.append(text)
         if len(kept)==expected:

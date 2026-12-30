@@ -517,6 +517,32 @@ class OptimizationTests(unittest.TestCase):
         self.assertIn(source[0],repaired)
         self.assertFalse(any(" ," in b for b in repaired))
 
+    def test_matrix_metric_repair_restores_verbatim_originals_before_legacy_audit(self):
+        from app.llm_resume_writer import _repair_role_bullets
+        from app.ats_audit import _new_metric_findings
+        original=["Optimized Spark workloads, reducing processing time by 30% across claims datasets.",
+                  "Built Event Hub pipelines for healthcare data.",
+                  "Maintained clinical data quality checks using validation rules."]
+        edited=["Optimized Spark workloads to reduce processing time by 30% across claims datasets.",
+                "Built new claims analytics with a 99% improvement.",
+                original[2]]
+        result=_repair_role_bullets(edited,original,3)
+        self.assertEqual(len(result),3)
+        self.assertIn(original[0],result)
+        self.assertIn(original[1],result)
+        self.assertNotIn("99%"," ".join(result))
+        self.assertEqual(_new_metric_findings({"Health":result},
+                         {"experience":[{"company":"Health","bullets":original}]},False),[])
+
+    def test_metric_repair_does_not_modify_original_punctuation(self):
+        from app.llm_resume_writer import _repair_role_bullets
+        from app.ats_audit import _new_metric_findings
+        original=["Optimized Spark workloads , reducing processing time by 30%."]
+        result=_repair_role_bullets(original,original,1)
+        self.assertEqual(result,original)
+        self.assertEqual(_new_metric_findings({"Health":result},
+                         {"experience":[{"company":"Health","bullets":original}]},False),[])
+
     def test_skill_cleanup_removes_platform_and_scd_duplicates(self):
         from app.llm_resume_writer import _compact_matrix_skills
         s={"AWS":["AWS Glue","Amazon EMR","AWS"],"Azure":["Azure Data Factory","Microsoft Azure"],

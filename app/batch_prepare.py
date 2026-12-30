@@ -201,7 +201,9 @@ def _critical_audit_feedback(audit):
             "Correct only the blocking factual/structural issues. Preserve the JD-tailored "
             f"content that is already valid. Keep exactly {_bullet_contract_text()}; "
             "preserve employer domains and cloud rules; do not invent numerical "
-            "claims. Keep wording concise enough to preserve the master-like two-page layout."
+            "claims. A metric-bearing master bullet must be preserved verbatim, not merely "
+            "with the same numbers. Restore the original whole bullet or retain only a "
+            "qualitative supported description. Keep wording concise enough to preserve the master-like two-page layout."
         ),
     }
 
@@ -310,7 +312,8 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
                 legacy = _make_quality_heuristics_advisory(ats_audit(job, profile, path))
                 if not legacy["passed"]:
                     history.append({"attempt":attempt, "status":"CONTENT_REJECTED",
-                                    "blocking_quality_gates":legacy.get("blocking_quality_gates")})
+                                    "blocking_quality_gates":legacy.get("blocking_quality_gates"),
+                                    "metric_violations":legacy.get("metric_violations",{})})
                     feedback = {**matrix_quality.revision_feedback(best["audit"] if best else legacy,
                                      best["payload"] if best else payload, source_plan=source_plan, last_audit=legacy,last_payload=payload, history=history),
                                 **_critical_audit_feedback(legacy)}
