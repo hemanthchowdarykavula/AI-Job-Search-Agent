@@ -15,7 +15,7 @@ except ImportError:  # pragma: no cover - Windows/local fallback
     fcntl = None
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
@@ -476,9 +476,65 @@ def _fallback_title_company(page: str) -> tuple[str, str]:
     return (title or bits[0][:180]), company
 
 
+def _non_posting_url(url: str | None) -> bool:
+    """Identify explicit talent-community forms, never specific job detail routes."""
+    try:
+        parsed = urlsplit(str(url or ""))
+    except ValueError:
+        return False
+    path = parsed.path.lower().rstrip("/")
+    segments = path.split("/")
+    # Eightfold uses /careers/join for the talent network. A genuine
+    # /careers/job/<id> must remain eligible, including tracking parameters.
+    if (parsed.hostname or "").lower().endswith(".eightfold.ai") and path.endswith("/careers/join"):
+        return True
+    form_segments = {"talent-network", "talent-community", "join-talent-network", "join-our-talent-community"}
+    if segments[-1] in form_segments:
+        return True
+    return segments[-1] in {"join", "register", "signup"} and "jtn_form_id" in parse_qs(parsed.query.lower())
+
+
+def _exact_submitted_job_metadata(submitted: str, page: str, meta: dict) -> bool:
+    """A single identified JobPosting on a direct employer's job-detail URL."""
+    path = urlsplit(submitted).path.lower().rstrip("/")
+    return bool(
+        not _non_posting_url(submitted)
+        and not _company_is_aggregator(urlsplit(submitted).hostname or "")
+        and not any((urlsplit(submitted).hostname or "") == host or
+                    (urlsplit(submitted).hostname or "").endswith("." + host)
+                    for host in _AGGREGATOR_HOSTS)
+        and re.search(r"/(?:job|jobs|job-details|jobdetail|position|posting)/.+", path)
+        and re.search(r"[0-9a-z]{4,}$", path)
+        and len(_jsonld_jobpostings(page)) == 1
+        and meta.get("requisition_id")
+        and _has_verified_job_title(meta.get("title"))
+        and _clean_company_label(meta.get("company"))
+    )
+
+
+def _invalid_manual_link(raw: dict, submitted: str) -> dict:
+    """Do not accept metadata or a page shell from an unrelated sign-up form."""
+    provider, identifier = detect_ats(submitted)
+    label, tenant = _ats_display(provider, identifier)
+    raw.update(url=submitted, original_url=submitted, source=provider or "manual_link",
+               ats_provider=provider, ats_identifier=identifier, ats_label=label,
+               ats_tenant=tenant, description="", description_complete=False,
+               description_usable=False, title="", title_verified=False,
+               company="", company_key="", company_verified=False,
+               requisition_id=None, company_source="unverified", invalid_job_link=True,
+               jd_fallback_reason="This is a talent-network registration page, not an exact job posting. Please supply the actual job-detail URL.")
+    return raw
+
+
 def fetch_manual_job(url: str) -> dict:
     """Resolve exactly the supplied link into clean employer metadata and the best public JD."""
     submitted = _normalize_url(url)
+    if _non_posting_url(submitted):
+        return _invalid_manual_link({
+            "external_id": _key_for_url(submitted), "submitted_url": submitted,
+            "manual_link": True, "manual_filters_bypassed": True,
+            "application_route": "MANUAL_LINK",
+        }, submitted)
     try:
         page = _fetch_public_page(submitted) or ""
     except Exception:
@@ -510,6 +566,26 @@ def fetch_manual_job(url: str) -> dict:
         "application_route": "MANUAL_LINK",
     }
 
+    # A complete single-requisition JobPosting on the submitted employer
+    # page is already authoritative. Do not scan the entire site for an ATS
+    # URL: embedded talent-network, chat and signup links are not this job.
+    # Keep the submitted detail URL, including any legitimate tracking data.
+    initial_exact = _exact_submitted_job_metadata(submitted, page, initial_meta)
+    submitted_provider, submitted_identifier = detect_ats(submitted)
+    if (initial_exact and not submitted_provider and
+            _looks_like_complete_jd(initial_meta.get("description"), "career_site")):
+        label, tenant = _ats_display("career_site", None)
+        raw.update(url=submitted, original_url=submitted, source="career_site",
+                   ats_provider="career_site", ats_identifier=None,
+                   ats_label=label, ats_tenant=tenant, company_verified=True,
+                   company_source="submitted_jobposting", title_verified=True,
+                   title_source="submitted_jsonld", description=initial_meta["description"],
+                   description_source="submitted_jsonld_exact_job",
+                   metadata_resolution_source="submitted_jsonld_exact_job",
+                   description_complete=True, description_usable=True,
+                   tailoring_mode="FULL_JD", jd_fallback_reason=None)
+        return raw
+
     # This is resolution, not discovery: follow only the supplied job and the
     # employer/ATS destination it exposes, then ask the production JD finalizer
     # for the strongest public description for that same job.
@@ -517,13 +593,36 @@ def fetch_manual_job(url: str) -> dict:
         resolved = resolve_original_ats(raw)
         if isinstance(resolved, dict):
             raw = resolved
-        resolved = resolve_full_jd(raw)
-        if isinstance(resolved, dict):
-            raw = resolved
+        if not _non_posting_url(raw.get("original_url") or raw.get("url")):
+            resolved = resolve_full_jd(raw)
+            if isinstance(resolved, dict):
+                raw = resolved
     except Exception:
         pass
 
     effective = raw.get("original_url") or raw.get("url") or submitted
+    if _non_posting_url(effective):
+        # Never overwrite the submitted job with a talent-community form.
+        # When the original JobPosting is identifiable but incomplete, hold it
+        # for a complete JD instead of consuming the unrelated form's text.
+        if initial_exact:
+            jd = initial_meta.get("description") or ""
+            label, tenant = _ats_display(submitted_provider or "career_site", submitted_identifier)
+            complete = _looks_like_complete_jd(jd, submitted_provider or "career_site")
+            raw.update(url=submitted, original_url=submitted, source=submitted_provider or "career_site",
+                       ats_provider=submitted_provider or "career_site", ats_identifier=submitted_identifier,
+                       ats_label=label, ats_tenant=tenant, company=initial_meta["company"],
+                       company_key=initial_meta["company"], company_verified=True,
+                       company_source="submitted_jobposting", title=initial_meta["title"],
+                       title_verified=True, title_source="submitted_jsonld",
+                       description=jd, description_source="submitted_jsonld_exact_job",
+                       metadata_resolution_source="submitted_jsonld_exact_job",
+                       requisition_id=initial_meta["requisition_id"],
+                       description_complete=bool(complete),
+                       description_usable=bool(complete or _looks_like_usable_jd(jd, submitted_provider or "career_site")),
+                       tailoring_mode="FULL_JD" if complete else "INCOMPLETE_JD")
+            return raw
+        return _invalid_manual_link(raw, submitted)
     provider, identifier = detect_ats(effective)
     provider = provider or raw.get("ats_provider")
     identifier = identifier or raw.get("ats_identifier")
@@ -758,6 +857,8 @@ def _get(key: str) -> tuple[dict, dict]:
 
 def process_job(key: str, force_refetch: bool = False) -> dict:
     state, row = _get(key)
+    if _non_posting_url(row.get("original_url") or row.get("url")):
+        force_refetch = True
     previous = dict(row) if ((row.get("profile2_score_optimization") if _profile2.get() else row.get("manual_matrix_optimization"))
                             and row.get("pdf_path") and Path(row["pdf_path"]).is_file()) else None
     def preserve_best(result):
@@ -870,7 +971,13 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
             flush=True,
         )
 
-        if not raw.get("description_usable") or not str(raw.get("description") or "").strip():
+        if raw.get("invalid_job_link") or _non_posting_url(raw.get("original_url") or raw.get("url")):
+            raw.update(description="", description_complete=False, description_usable=False,
+                       url=raw.get("submitted_url") or row.get("submitted_url") or raw.get("url"),
+                       original_url=raw.get("submitted_url") or row.get("submitted_url") or raw.get("url"))
+            ignore_status = "INVALID_JOB_LINK"
+            ignore_reason = raw.get("jd_fallback_reason") or "The resolved URL is a talent-network registration page, not the exact job posting. Retry from the original job-detail link."
+        elif not raw.get("description_usable") or not str(raw.get("description") or "").strip():
             ignore_status = "IGNORED_NO_JD"
             ignore_reason = "No usable JD could be extracted."
         elif not _has_verified_job_title(raw.get("title")) or raw.get("title_verified") is False:
