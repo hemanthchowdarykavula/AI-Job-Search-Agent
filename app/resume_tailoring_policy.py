@@ -164,7 +164,7 @@ def determine_tailoring_policy(job, coverage_plan: dict, *, employer_counts=None
             "Cigna Healthcare": "azure_master_baseline_light_alignment_only",
             "Target Corporation": "aws_master_baseline_light_alignment_only",
         },
-        "historical_ai_policy": "AI-era technologies are allowed only in Fidelity when JD-supported",
+        "historical_ai_policy": "One JD-relevant and source-backed AI/ML accomplishment in Fidelity when applicable; never insert AI work into Cigna or Target",
     }
 
     if employer_counts:

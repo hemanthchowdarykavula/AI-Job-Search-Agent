@@ -79,13 +79,7 @@ EMPLOYER_DOMAIN = {"Fidelity Investments": "financial", "Cigna Healthcare": "hea
 
 # User historical-timeline rule: AI-era technologies are valid only in the
 # current Fidelity role, never in Cigna (2022-2023) or Target (2020-2021).
-OLDER_EMPLOYER_AI_PATTERN = re.compile(
-    r"(?i)(?:\bartificial intelligence\b|\bAI/ML\b|\bgenerative AI\b|\bgenAI\b|"
-    r"\blarge language models?\b|\bLLMs?\b|\bretrieval[- ]augmented generation\b|\bRAG\b|"
-    r"\bvector stores?\b|\bvector search\b|\bembeddings?\b|\bMLOps\b|\bmodel serving\b|"
-    r"\bmodel inference\b|\bfeature stores?\b|\bClaude\b|\bCursor\b)"
-)
-
+from app.resume_ai_policy import AI_EXPERIENCE_PATTERN as OLDER_EMPLOYER_AI_PATTERN
 
 def _norm(value):
     return re.sub(r"\s+", " ", (value or "").lower()).strip()
