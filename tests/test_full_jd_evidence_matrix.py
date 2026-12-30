@@ -39,6 +39,22 @@ class MatrixTests(unittest.TestCase):
             {"Finance":"Designed and monitored financial transaction pipelines"},
             {"Finance":"Financial transaction pipelines"},LEGACY)
 
+    def test_each_revision_gets_all_match_states_and_actions(self):
+        first=self.grade(findings())
+        latest=self.grade([*findings()[:2],finding(3,"missing","missing"),findings()[3]])
+        plan=[{"id":"R02","availability":"missing"},{"id":"R03","availability":"partial"}]
+        result=m.revision_feedback(first,source_plan=plan,last_audit=latest)
+        before=result["best_draft_requirement_review"]
+        after=result["most_recent_draft_requirement_review"]
+        self.assertEqual(len(before["requirements"]),len(MATRIX))
+        self.assertEqual(before["counts"]["ats"],{"full":2,"partial":1,"missing":1})
+        self.assertEqual(after["counts"]["ats"],{"full":2,"partial":0,"missing":2})
+        actions={r["id"]:r["action"] for r in before["requirements"]}
+        self.assertEqual(actions["R01"],"preserve")
+        self.assertEqual(actions["R02"],"no_documented_match")
+        self.assertEqual(actions["R03"],"rewrite_supported_gap")
+        self.assertIn("excluded",before["not_applicable_to_resume_score"])
+
     def test_full_matrix_penalizes_required_missing_but_or_is_one_criterion(self):
         a=self.grade(findings())
         self.assertEqual(a["requirements_evaluated"],4)
@@ -542,6 +558,83 @@ class OptimizationTests(unittest.TestCase):
         self.assertIn("Strong Python evidence",result["experience"][0]["bullets"])
         self.assertIn("Improved transaction pipeline",result["experience"][0]["bullets"])
         self.assertEqual(result["experience"][1],previous["experience"][1])
+
+    def test_first_pass_shortlists_real_work_across_all_employers(self):
+        base={"skills":{"Languages":["Python"],"BI":["Power BI"]},
+              "experience":[{"company":"Finance","bullets":["Designed financial transaction pipelines using Python"]},
+                            {"company":"Healthcare","bullets":["Built Power BI claims dashboards"]},
+                            {"company":"Retail","bullets":["Processed POS data with SQL"]}]}
+        hints=m.candidate_source_shortlist(MATRIX,base)
+        by_id={r["id"]:r for r in hints}
+        self.assertEqual(by_id["R01"]["likely_source_bullets"][0]["company"],"Finance")
+        self.assertEqual(by_id["R04"]["likely_source_bullets"][0]["company"],"Healthcare")
+        self.assertEqual(by_id["R02"]["likely_source_bullets"],[])
+        self.assertEqual(by_id["R02"]["literal_skill_candidates"],[])
+        self.assertEqual(by_id["R01"]["literal_skill_candidates"],[{"category":"Languages","skill":"Python"}])
+
+    def test_adaptive_revision_rebuilds_low_score_and_patches_near_target(self):
+        from app.llm_resume_writer import _matrix_revision_strategy,build_prompt
+        prev={"experience":[{"company":"Finance","bullets":["Work"]}],"skills":{"L":["Python"]}}
+        feedback={"best_previous_draft":prev,"preserve_full_evidence":["R01"],
+                  "previous_ats_score":78,"previous_job_fit":77}
+        self.assertEqual(_matrix_revision_strategy(1,feedback),"first_pass")
+        self.assertEqual(_matrix_revision_strategy(2,feedback),"full_rewrite")
+        self.assertEqual(_matrix_revision_strategy(3,feedback),"full_rewrite")
+        near={**feedback,"previous_ats_score":94,"previous_job_fit":93,"best_draft_gaps_ranked":[{"id":"R02"}]}
+        self.assertEqual(_matrix_revision_strategy(2,near),"targeted_patch")
+        self.assertEqual(_matrix_revision_strategy(3,near),"targeted_patch")
+        wide={**near,"best_draft_gaps_ranked":[{"id":x} for x in ("R01","R02","R03","R04")]}
+        self.assertEqual(_matrix_revision_strategy(2,wide),"full_rewrite")
+        job=SimpleNamespace(title="Engineer",company="Example",description=JD)
+        p=build_prompt(job,audit_feedback=feedback,coverage_plan={"quality_matrix":MATRIX,"matrix_draft_attempt":2})
+        self.assertEqual(p["optimization_strategy"]["mode"],"full_rewrite")
+        self.assertEqual(len(p["candidate_source_shortlist"]),len(MATRIX))
+
+    def test_matrix_writer_uses_standalone_consistent_system_prompt(self):
+        from app import llm_resume_writer as writer
+        import os,json
+        job=SimpleNamespace(title="Engineer",company="Example",description=JD)
+        raw={"summary":"Good", "skills":{"Languages":["Python"]},
+             "experience":[{"company":"Finance","bullets":["Python"]}]}
+        with patch.dict(os.environ,{"OPENAI_API_KEY":"test-only"}), \
+             patch.object(writer,"_read_cache",return_value=None), \
+             patch.object(writer,"_call_responses_api",return_value={"output_text":json.dumps(raw)}) as api, \
+             patch.object(writer,"_summary_contract_violations",return_value=[]), \
+             patch.object(writer,"_write_cache"), \
+             patch.object(writer,"_normalize_generated_resume",side_effect=lambda x,*a,**k:x):
+            writer.generate_with_llm(job,coverage_plan={"quality_matrix":MATRIX})
+        instructions=api.call_args.kwargs["instructions"]
+        self.assertEqual(instructions,writer.MATRIX_WRITER_RULES)
+        self.assertNotIn("New tools/services absent from the master may be added",instructions)
+        self.assertIn("BEFORE RETURNING JSON",instructions)
+
+    def test_review_citation_repair_preserves_other_grades_and_claims(self):
+        from app import llm_resume_writer as writer
+        original_findings=findings()
+        # Reviewer saw the skill but made a transcription error. The attempt
+        # must correct the reference, never elevate a previously missing row.
+        original_findings[2]=finding(3,"partial","partial","Financial pipeline phrase typo","Designed and monitored financial transaction pipelines")
+        raw=rating(original_findings)
+        roles={"Finance":"Designed and monitored financial transaction pipelines"}
+        pdf_roles={"Finance":"Financial transaction pipelines"}
+        first=m.grade_matrix(MATRIX,raw,PDF,MASTER,roles,pdf_roles,LEGACY)
+        corrected=finding(3,"partial","partial","Financial transaction pipelines","Designed and monitored financial transaction pipelines")
+        def fake(job,*,profile_contract):
+            self.assertEqual(profile_contract["request_kind"],"independent_reference_repair")
+            self.assertEqual(len(profile_contract["prompt"]["affected_requirements"]),1)
+            self.assertEqual(profile_contract["prompt"]["rendered_pdf_text"],PDF)
+            return profile_contract["validate"]({"findings":[corrected]})
+        with patch.object(writer,"generate_with_llm",side_effect=fake):
+            result=m.repair_review_references(SimpleNamespace(),MATRIX,raw,first,PDF,MASTER,roles,pdf_roles,LEGACY)
+        self.assertEqual(result["review_reference_repairs"],["R03"])
+        self.assertEqual(result["requirement_matrix"][1],first["requirement_matrix"][1])
+        self.assertEqual(result["writing_quality_matrix"],first["writing_quality_matrix"])
+        self.assertEqual(result["unsupported_claims"],first["unsupported_claims"])
+        self.assertEqual(result["requirement_matrix"][2]["evidence_fit"],"partial")
+        elevated={**corrected,"fit":"full"}
+        with patch.object(writer,"generate_with_llm",side_effect=lambda job,*,profile_contract:profile_contract["validate"]({"findings":[elevated]})):
+            result=m.repair_review_references(SimpleNamespace(),MATRIX,raw,first,PDF,MASTER,roles,pdf_roles,LEGACY)
+        self.assertEqual(result,first)
 
     def test_manual_writer_keeps_evidence_context_and_fixed_domains(self):
         from app.llm_resume_writer import build_prompt

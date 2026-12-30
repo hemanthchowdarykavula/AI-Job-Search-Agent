@@ -347,6 +347,7 @@ def _prepare_matrix_resume(job, profile, coverage_plan):
                 history.append({"attempt":attempt,"status":"REVIEWED" if audit["passed"] else "SOURCE_REJECTED",
                                 "ats":audit["internal_ats_score"],"fit":audit["recruiter_fit_score"],
                                 "requirements":len(matrix),
+                                "requirement_review":matrix_quality.requirement_review_report(audit,source_plan),
                                 "parse_score":audit.get("resume_parse_score"),
                                 "source_utilization":audit.get("source_utilization_score")})
                 print(f"FULL JD MATRIX | ATS={audit['internal_ats_score']} | fit={audit['recruiter_fit_score']} | passed={audit['passed']}",flush=True)
