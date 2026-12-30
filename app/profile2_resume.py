@@ -153,7 +153,8 @@ def _tailored_skills(base, terms):
             canonical, replacement = SKILL_EXPANSIONS.get(value, ("", value))
             expanded.append(replacement if canonical and any(_match_term(canonical, t) or _match_term(t, canonical) for t in terms) else value)
         result[category] = _rank(expanded, terms)
-    return result
+    from app.skill_taxonomy import regroup_skills
+    return {category: _rank(values, terms) for category, values in regroup_skills(result, base["skills"]).items()}
 
 def _coverage(raw, base):
     profile = {"skill_categories": base["skills"], "experience": base["experience"]}
@@ -267,9 +268,9 @@ def _validate_rewrite(base, result, policy=None):
 
 
 def _reconcile_skills(base, terms, proposed, final_bullets):
-    """Same full-resume skill reconciliation principle; keep original categories
-    and qualifiers, add only technical phrases directly supported by the base and
+    """Keep qualifiers and canonical groups, and add only supported phrases
     reflected in the validated final employer content."""
+    from app.skill_taxonomy import classify_skill, regroup_skills
     skills=_tailored_skills(base,terms)
     if not isinstance(proposed,dict):
         return skills
@@ -279,7 +280,7 @@ def _reconcile_skills(base, terms, proposed, final_bullets):
     existing=" ".join(v for values in skills.values() for v in values)
     additions=0
     for category,items in proposed.items():
-        if category not in skills or not isinstance(items,list):
+        if not isinstance(items,list):
             continue
         for term in items:
             if additions>=4:
@@ -290,13 +291,12 @@ def _reconcile_skills(base, terms, proposed, final_bullets):
                 continue
             # Preserve explicit Basic/training-only qualifiers. A new skill
             # label cannot imply professional expertise in a training-only tool.
-            if any("basic" in v.casefold() and _match_term(v,term) for v in base["skills"].get(category,[])):
+            if any("basic" in v.casefold() and _match_term(v,term) for values in base["skills"].values() for v in values):
                 continue
-            skills[category].append(term)
+            skills.setdefault(classify_skill(term, category), []).append(term)
             existing+=" "+term
             additions+=1
-        skills[category]=_rank(skills[category],terms)
-    return skills
+    return {category: _rank(values, terms) for category, values in regroup_skills(skills, base["skills"]).items()}
 
 def _llm_full_resume(raw, base, terms, *, attempt=1, feedback=None, source_requirements=None, plan=None):
     """Candidate adapter for the exact shared production writer."""
@@ -322,7 +322,7 @@ def _llm_full_resume(raw, base, terms, *, attempt=1, feedback=None, source_requi
         "Use the supplied coverage plan and factual evidence map as guidance, not as permission to invent qualifications. Candidate-declared general skills can be listed in Technical Skills without an employer bullet or additional evidence, but do not infer employer usage, duration, certification or achievement. "
         "Rewrite the summary and current role meaningfully; retain strong existing content and avoid repetitive wording. "
         "The profile is scored against both 95 percent targets; improve supported missing terms using feedback. "
-        "Return valid JSON with summary (single paragraph close to master length), skills (original category names and proposed verified technical terms), "
+        "Return valid JSON with summary (single paragraph close to master length), skills (standard recognized category names and proposed verified technical terms), "
         "experience (array of objects each containing bullets in identical source order, exactly the requested number). "
         "Do not return any personal details, dates or additional sections. "
         "Make every bullet concise enough to fit the original two pages."
@@ -337,7 +337,7 @@ def _llm_full_resume(raw, base, terms, *, attempt=1, feedback=None, source_requi
         "jd_evidence_policy":policy,
         "structure_contract":{"summary_paragraphs":1,"summary_target_words":len(base["summary"].split()),
                               "employer_bullet_counts":employer_counts,"skill_categories":list(base["skills"]),"page_count":2},
-        "skills_policy":{"reflect_entire_final_resume":True,"preserve_original_categories":True,
+        "skills_policy":{"reflect_entire_final_resume":True,"use_canonical_skill_categories":True,
                          "historical_skills_remain_master_backed":True},
         "priority_terms":terms,"source_requirement_map":source_requirements or [],"attempt":attempt}
     if feedback:

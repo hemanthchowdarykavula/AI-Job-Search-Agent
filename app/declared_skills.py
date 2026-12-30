@@ -16,12 +16,7 @@ import threading
 
 _LOCK=threading.RLock()
 ROOT=Path(__file__).resolve().parents[1]
-CATEGORIES=("Programming Languages","Data Integration & Orchestration",
-            "Big Data & Data Processing","Cloud Platforms (AWS)",
-            "Cloud Platforms (Azure)","Cloud Platforms (GCP)","Data Warehousing",
-            "Databases","Data Modeling","Data Quality & Governance","DevOps & CI/CD",
-            "AI/ML Data Engineering","Data Visualization & BI","APIs & Integration",
-            "Other Technical Skills")
+from app.skill_taxonomy import CATEGORIES, classify_skill, skill_key
 
 def _path(profile, state_dir=None):
     if profile not in ("primary","profile2"):
@@ -41,7 +36,8 @@ def read(profile="primary", state_dir=None):
         return []
     with _LOCK:
         rows=json.loads(path.read_text(encoding="utf-8"))
-    return rows if isinstance(rows,list) else []
+    return [{**row, "category": classify_skill(row["value"], row.get("category"))}
+            for row in rows if isinstance(row,dict) and isinstance(row.get("value"),str)] if isinstance(rows,list) else []
 
 def _write(path,rows):
     path.parent.mkdir(parents=True,exist_ok=True)
@@ -62,11 +58,11 @@ def save(profile, category, skills, *, attested, state_dir=None):
     values=[_valid_label(s) for s in skills]
     with _LOCK:
         rows=read(profile,state_dir)
-        keys={str(r.get("value","")).casefold() for r in rows}
+        keys={skill_key(r.get("value","")) for r in rows}
         for value in values:
-            if value.casefold() not in keys:
-                rows.append({"category":category,"value":value,"source":"candidate_declared_general_skill"})
-                keys.add(value.casefold())
+            if skill_key(value) not in keys:
+                rows.append({"category":classify_skill(value,category),"value":value,"source":"candidate_declared_general_skill"})
+                keys.add(skill_key(value))
         if len(rows)>200:
             raise ValueError("Keep your saved inventory to at most 200 skills.")
         _write(_path(profile,state_dir),rows)
@@ -74,7 +70,7 @@ def save(profile, category, skills, *, attested, state_dir=None):
 
 def remove(profile, value, *, state_dir=None):
     with _LOCK:
-        rows=[r for r in read(profile,state_dir) if r.get("value","").casefold()!=str(value).casefold()]
+        rows=[r for r in read(profile,state_dir) if skill_key(r.get("value",""))!=skill_key(value)]
         _write(_path(profile,state_dir),rows)
     return rows
 
@@ -89,7 +85,7 @@ def overlay(master, description, profile, matches, *, state_dir=None):
             continue
         skills=out.setdefault("skills",{})
         existing=[v for values in skills.values() for v in values]
-        if not any(str(v).casefold()==value.casefold() for v in existing):
+        if not any(skill_key(v)==skill_key(value) for v in existing):
             skills.setdefault(row["category"],[]).append(value)
         out.setdefault("supplemental_general_skills",[]).append({"category":row["category"],"value":value,
             "provenance":"Candidate-declared general skill; no employer attribution, duration or achievement implied."})
@@ -108,7 +104,7 @@ def suggestions(rows,master,saved,matches):
         for term in jd_skill_terms(job.get("description") or ""):
             if term.casefold() not in seen and not matches(term,present):
                 seen.add(term.casefold())
-                result.append({"value":term,"job":str(job.get("company") or "")})
+                result.append({"value":term,"category":classify_skill(term),"job":str(job.get("company") or "")})
                 if len(result)>=30:return result
         for req in (job.get("ats_audit") or {}).get("requirement_matrix",[]):
             if req.get("type") not in ("skill","experience") or req.get("ats_match")=="full":
@@ -120,7 +116,7 @@ def suggestions(rows,master,saved,matches):
                     try: term=_valid_label(term)
                     except ValueError: continue
                     seen.add(term.casefold())
-                    result.append({"value":term,"job":str(job.get("company") or "")})
+                    result.append({"value":term,"category":classify_skill(term),"job":str(job.get("company") or "")})
                     if len(result)>=30:
                         return result
     return result

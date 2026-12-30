@@ -54,5 +54,5 @@ class DeclaredSkillInventoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as path:
             registry.save("primary","Languages",["Scala (Basic)"],attested=True,state_dir=path)
             out=registry.overlay(BASE,"Scala experience","primary",lambda t,x:matrix.group_match([t],x),state_dir=path)
-            self.assertEqual(out["skills"]["Languages"],["Scala (Basic)"])
+            self.assertEqual(out["skills"]["Programming Languages"],["Scala (Basic)"])
             self.assertEqual(BASE["skills"],{"Programming":["Python"]})

@@ -301,7 +301,7 @@ most relevant skill categories and technologies first. Prefer a single concise a
 business purpose sentence per bullet, about 20-35 words when possible; avoid repeated openings,
 generic responsibilities, walls of text and redundant tools. Keep documented accomplishments
 and measurable outcomes when relevant. Every employer bullet must describe a different
-achievement; do not repeat a project point after rewriting another bullet. Use one modeling term for synonymous SCD entries. Consolidate cloud platforms and services into one category per vendor, streaming into Big Data & Data Processing, ETL/orchestration into Data Integration & Orchestration, and validation into Data Quality & Governance. Avoid near-duplicate or one-item category fragments. List only specific useful cloud services where the platform name is already in the category. Preserve chronological role order and two pages.
+achievement; do not repeat a project point after rewriting another bullet. Use recognized standard Technical Skills headings; classify each technology by its actual family, not its proposed heading. Do not place databases under programming languages or CI/CD tools under cloud platforms. Use one modeling term for synonymous SCD entries. Consolidate cloud platforms and services into one category per vendor, streaming into Big Data & Data Processing, ETL/orchestration into Data Integration & Orchestration, and validation into Data Quality & Governance. Avoid near-duplicate or one-item category fragments. List only specific useful cloud services where the platform name is already in the category. Preserve chronological role order and two pages.
 TARGET FIRST DRAFT: 95% ATS and 95% evidence-backed job fit wherever the verified history
 supports it. Before writing, study every scored requirement against the full job description and
 complete master resume. Use the pre-writing opportunity plan to target every full or partial documented match, if available, as additional guidance rather than a replacement for reading the whole JD and candidate baseline. A missing planner row is not a prohibition: check the full baseline for a relevant declared skill or genuinely transferable documented duty before leaving it out. Do not mistake adjacent evidence for full qualification. Plan where each relevant competency appears in summary, skills,
@@ -1041,65 +1041,9 @@ def _assert_no_duplicate_technologies(skills: dict, experience: list[dict]) -> N
 
 
 def _regroup_matrix_skills(skills, master_skills):
-    """Use known skill families, not arbitrary model-assigned headings.
-
-    Prefer canonical master categories for documented tools, route common
-    equivalent labels into those same categories, and keep genuine new families
-    only as a fallback. Never insert a missing skill here.
-    """
-    known = {}
-    for category, values in master_skills.items():
-        for value in values:
-            known.setdefault(_canonical_technology_label(value).casefold(), category)
-    category_aliases = {
-        "distributed processing & streaming": "Big Data & Data Processing",
-        "big data & streaming": "Big Data & Data Processing",
-        "streaming": "Big Data & Data Processing",
-        "data transformation, orchestration & testing": "Data Integration & Orchestration",
-        "data warehousing & lakehouse": "Data Warehousing",
-        "data integration & etl": "Data Integration & Orchestration",
-        "data quality & testing": "Data Quality & Governance",
-        "aws": "Cloud Platforms (AWS)",
-        "microsoft azure": "Cloud Platforms (Azure)",
-        "azure": "Cloud Platforms (Azure)",
-        "gcp": "Cloud Platforms (GCP)",
-    }
-    def category_for(label, category):
-        key = label.casefold()
-        # Glue Catalog belongs next to Glue; retain the more specific provider family
-        # even if the older master filed it under governance.
-        if key == "aws glue data catalog":
-            return "Cloud Platforms (AWS)"
-        if key in known:
-            return known[key]
-        families = (
-            (r"\b(?:spark structured streaming|structured streaming|spark sql|stream processing|pyspark|cdc|change data capture)\b", "Big Data & Data Processing"),
-            (r"\b(?:data validation|data quality|data lineage|data governance|data reconciliation|data profiling)\b", "Data Quality & Governance"),
-            (r"\b(?:etl|elt|orchestration|data integration|pipeline design|data transformation)\b", "Data Integration & Orchestration"),
-            (r"\b(?:dimensional modeling|star schema|snowflake schema|slowly changing dimension[s]?|scd(?:\s+type)?\s*2)\b", "Data Modeling"),
-            (r"\b(?:medallion architecture|lakehouse|data warehousing|data warehouse)\b", "Data Warehousing"),
-            (r"\b(?:aws|amazon web services|amazon (?:s3|emr|redshift|kinesis)|glue data catalog)\b", "Cloud Platforms (AWS)"),
-            (r"\b(?:azure|adls gen2)\b", "Cloud Platforms (Azure)"),
-            (r"\b(?:gcp|google cloud|bigquery)\b", "Cloud Platforms (GCP)"),
-        )
-        return next((target for pattern,target in families if re.search(pattern,key)), category_aliases.get(category.casefold(),category))
-
-    out, emitted = {}, set()
-    for category, values in skills.items():
-        for value in values:
-            label = _canonical_technology_label(value)
-            key = label.casefold()
-            if key in emitted:
-                continue
-            target = category_for(label, category)
-            # Normalize provider aliases even when the model used a broader heading.
-            if target == "Cloud Platforms (Azure)":
-                target = "Cloud Platforms (Microsoft Azure)"
-            if target == "Cloud Platforms (AWS)":
-                target = "Cloud Platforms (Amazon Web Services / AWS)"
-            out.setdefault(target, []).append(label)
-            emitted.add(key)
-    return out
+    """Classify each skill consistently; model headings are only a fallback."""
+    from app.skill_taxonomy import regroup_skills
+    return regroup_skills(skills, master_skills, label_normalizer=_canonical_technology_label)
 
 
 def _normalize_generated_resume(result: dict, job, *, matrix_mode=False) -> dict:
@@ -1123,10 +1067,11 @@ def _normalize_generated_resume(result: dict, job, *, matrix_mode=False) -> dict
         normalized["experience"],
         description,
     )
+    categorized_source = load_master_resume().get("skills", {})
     if matrix_mode:
         from app import resume_quality_matrix as quality
         categorized_source = quality.master_for_job(job,load_master_resume()).get("skills", {})
-        normalized["skills"] = _compact_matrix_skills(_regroup_matrix_skills(normalized["skills"], categorized_source))
+    normalized["skills"] = _compact_matrix_skills(_regroup_matrix_skills(normalized["skills"], categorized_source))
     _assert_no_duplicate_technologies(
         normalized["skills"],
         normalized["experience"],

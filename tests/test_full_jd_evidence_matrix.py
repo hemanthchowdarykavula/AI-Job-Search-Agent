@@ -103,7 +103,7 @@ class MatrixTests(unittest.TestCase):
         source={"Languages":["Python","SQL"],"Visualization":["Power BI"],"Platforms":["Snowflake"]}
         generated={"Cloud":["Python","Snowflake"],"Other":["Power BI","Python"]}
         self.assertEqual(_regroup_matrix_skills(generated,source),{
-            "Languages":["Python"],"Platforms":["Snowflake"],"Visualization":["Power BI"]})
+            "Programming Languages":["Python"],"Data Warehousing & Lakehouse":["Snowflake"],"Data Visualization & BI":["Power BI"]})
 
     def test_fragmented_capital_one_style_groups_are_consolidated(self):
         from app.llm_resume_writer import _regroup_matrix_skills, _compact_matrix_skills

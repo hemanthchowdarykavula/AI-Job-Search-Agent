@@ -1381,7 +1381,7 @@ def api_declared_skills():
     saved=registry.read(_declared_skills_profile(),STATE_DIR)
     jobs=sorted(_load_state()["jobs"].values(),key=lambda row:row.get("updated_at") or "",reverse=True)[:20]
     return {"skills":saved,
-            "categories":list(dict.fromkeys([*master.get("skills",{}),*registry.CATEGORIES])),
+            "categories":list(registry.CATEGORIES),
             "suggestions":registry.suggestions(jobs,master,saved,lambda term,text:group_match([term],text))}
 
 @router.post("/api/manual-links/declared-skills")
@@ -1691,7 +1691,7 @@ textarea:focus{border-color:#4b8bf0;box-shadow:0 0 0 3px rgba(75,139,240,.13)}
     <details class="entry" id="mySkillPanel">
       <summary class="entryTitle" style="cursor:pointer">My technical skills <span id="mySkillCount" class="entryHint"></span></summary>
       <p class="entryHint">Save skills you know once. Relevant saved skills are automatically added to future tailored resumes without requiring an employer project reference.</p>
-      <label for="mySkillCategory">Skill category</label>
+      <label for="mySkillCategory">Category for unfamiliar skills (known skills are grouped automatically)</label>
       <select id="mySkillCategory" class="skillSelect"></select>
       <label for="mySkillInput">Skills to add (comma-separated or one per line)</label>
       <textarea id="mySkillInput" rows="2" placeholder="e.g. Apache Flink, Apache Iceberg"></textarea>
@@ -1738,10 +1738,10 @@ const skillPanel=document.getElementById("mySkillPanel"),skillCategory=document.
 function renderDeclaredSkills(d){
   const previous=skillCategory.value;
   skillCategory.innerHTML=(d.categories||[]).map(c=>'<option value="'+esc(c)+'">'+esc(c)+'</option>').join("");
-  if((d.categories||[]).includes(previous))skillCategory.value=previous;
+  if((d.categories||[]).includes(previous))skillCategory.value=previous;else skillCategory.value="Other Technical Skills";
   document.getElementById("mySkillCount").textContent=(d.skills||[]).length+" saved";
-  document.getElementById("mySavedSkills").innerHTML=(d.skills||[]).map(r=>'<button type="button" class="btn" title="Remove saved skill" data-remove-skill="'+esc(r.value)+'">'+esc(r.value)+' ×</button>').join("")||'<span class="entryHint">No additional declared skills saved.</span>';
-  document.getElementById("mySkillSuggestions").innerHTML=(d.suggestions||[]).map(r=>'<button type="button" class="btn" title="Suggested by '+esc(r.job)+'" data-suggest-skill="'+esc(r.value)+'">+ '+esc(r.value)+'</button>').join("")||'<span class="entryHint">No additional suggestions available.</span>';
+  document.getElementById("mySavedSkills").innerHTML=(d.skills||[]).map(r=>'<button type="button" class="btn" title="'+esc(r.category)+': remove saved skill" data-remove-skill="'+esc(r.value)+'">'+esc(r.value)+' ×</button>').join("")||'<span class="entryHint">No additional declared skills saved.</span>';
+  document.getElementById("mySkillSuggestions").innerHTML=(d.suggestions||[]).map(r=>'<button type="button" class="btn" title="'+esc(r.category)+' — suggested by '+esc(r.job)+'" data-suggest-skill="'+esc(r.value)+'">+ '+esc(r.value)+'</button>').join("")||'<span class="entryHint">No additional suggestions available.</span>';
 }
 async function declaredSkillsRequest(path="",body=null){
   const r=await fetch("/api/manual-links/declared-skills"+path,body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{cache:"no-store"});
