@@ -904,8 +904,17 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
                               matrix_signature(old_audit)==matrix_signature(new_audit))
         regressions = (strong_match_regressions(old_audit,new_audit)
                        if comparable and not _profile2.get() else [])
-        if (result.get("next_action")=="READY_TO_APPLY" and not regressions and
-                (not comparable or audit_rank(new_audit)>=audit_rank(old_audit))):
+        # Changed matrix extraction used to bypass the entire comparison,
+        # allowing a visibly worse score to replace a validated resume. On the
+        # same JD, retain the earlier artifact if either displayed score falls;
+        # mark the older assessment as historical when denominators differ.
+        same_jd = previous.get("description") == row.get("description")
+        new_ready = result.get("next_action") == "READY_TO_APPLY"
+        score_fields = ("internal_ats_score", "recruiter_fit_score")
+        scores_available = all(isinstance(a.get(f),(int,float)) for a in (old_audit,new_audit) for f in score_fields)
+        score_regression = scores_available and any(new_audit[f] < old_audit[f] for f in score_fields)
+        if new_ready and (not same_jd or (not regressions and not score_regression and
+                (not comparable or audit_rank(new_audit)>=audit_rank(old_audit)))):
             return result
         # Keep the previously validated file and measured score when a refresh
         # cannot improve it. Do not silently replace it with a worse version.
@@ -924,7 +933,10 @@ def process_job(key: str, force_refetch: bool = False) -> dict:
             old["last_regeneration_attempted_at"] = _now()
         old["both_targets_met"]=bool((old.get("internal_ats_score") or 0)>=95 and (old.get("recruiter_fit_score") or 0)>=95)
         old["target_status"]="TARGET_MET" if old["both_targets_met"] else "BELOW_TARGET"
-        old["optimization_note"]="Earlier validated resume retained because the new attempt did not improve both-score ranking."
+        old["last_regeneration_scores"] = {f:new_audit.get(f) for f in score_fields}
+        old["last_regeneration_matrix_comparable"] = comparable
+        old["optimization_note"] = ("Earlier validated resume retained because the new attempt did not improve both scores. "
+                                    + ("The retained score is historical; the new requirement matrix differed." if not comparable else ""))
         return {"next_action":"READY_TO_APPLY","pdf_path":previous["pdf_path"],
                 "resume_path":previous.get("resume_path") or previous["pdf_path"],
                 "ats_audit":old,"artifact_validation":previous.get("artifact_validation"),
