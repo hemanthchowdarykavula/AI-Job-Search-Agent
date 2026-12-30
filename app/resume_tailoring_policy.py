@@ -164,7 +164,7 @@ def determine_tailoring_policy(job, coverage_plan: dict, *, employer_counts=None
             "Cigna Healthcare": "azure_master_baseline_light_alignment_only",
             "Target Corporation": "aws_master_baseline_light_alignment_only",
         },
-        "historical_ai_policy": "One JD-relevant and source-backed AI/ML accomplishment in Fidelity when applicable; never insert AI work into Cigna or Target",
+        "historical_ai_policy": "One JD-relevant AI accomplishment normally; additional distinct relevant source-backed AI achievements for explicit AI JDs, only in the most recent employer",
     }
 
     if employer_counts:
@@ -182,7 +182,7 @@ def determine_tailoring_policy(job, coverage_plan: dict, *, employer_counts=None
             minimum_master_bullets_retained=retention,
             employer_tailoring_policy={name:("primary_jd_tailored_current_employer" if i==0
                         else "master_backed_history_light_alignment_only") for i,name in enumerate(names)},
-            historical_ai_policy="AI-era technologies only in roles with dated master-backed evidence",
+            historical_ai_policy="One JD-relevant AI accomplishment normally; additional distinct relevant source-backed AI achievements for explicit AI JDs, only in the most recent employer",
         )
     return result
 

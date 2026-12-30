@@ -72,7 +72,7 @@ class FidelityAIPolicyTests(unittest.TestCase):
         raw[5] = "Built trading data pipelines using LangChain, RAG and ChatGPT for predictive models."
         result = writer._enforce_fidelity_ai_bullet(raw,self.fidelity,"Build generative AI with LangChain and RAG.")
         self.assertEqual(len(result),len(raw))
-        self.assertEqual(sum(bool(policy.AI_EXPERIENCE_PATTERN.search(b)) for b in result),1)
+        self.assertEqual(sum(bool(policy.AI_EXPERIENCE_PATTERN.search(b)) for b in result),2)
         self.assertNotIn("LangChain"," ".join(result))
         self.assertNotIn("ChatGPT"," ".join(result))
         self.assertIn("AI/ML"," ".join(result))
@@ -83,7 +83,7 @@ class FidelityAIPolicyTests(unittest.TestCase):
         raw[2]["bullets"][1] = "Used LangGraph and machine learning to process retail orders."
         result = writer._normalize_experience(raw,self.master["skills"],matrix_mode=True,
                                               description="Build Python data pipelines and AI workloads.")
-        self.assertEqual(sum(bool(policy.AI_EXPERIENCE_PATTERN.search(b)) for b in result[0]["bullets"]),1)
+        self.assertEqual(sum(bool(policy.AI_EXPERIENCE_PATTERN.search(b)) for b in result[0]["bullets"]),2)
         self.assertFalse(any(policy.AI_EXPERIENCE_PATTERN.search(b) for r in result[1:] for b in r["bullets"]))
         self.assertEqual(_temporal_credibility_violations({r["company"]:r["bullets"] for r in result}),[])
         self.assertEqual(len(_temporal_credibility_violations({"Cigna Healthcare":["Used ChatGPT."],

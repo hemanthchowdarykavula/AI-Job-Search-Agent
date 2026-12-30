@@ -28,6 +28,7 @@ from reportlab.platypus import Paragraph
 from app.ats_audit import ATS_TARGET, HUMAN_QUALITY_TARGET, MIN_EXPERIENCE_DEPTH, OLDER_EMPLOYER_AI_PATTERN, _contains, _metric_tokens, score_resume_content
 from app.cloud_policy import detect_cloud_families
 from app.resume_tailoring_policy import determine_tailoring_policy
+from app.resume_ai_policy import current_role_ai_plan, enforce_current_ai_bullets
 from app.jd_coverage_plan import build_coverage_plan
 from app.resume_generator import jd_skill_terms, safe_name
 
@@ -226,7 +227,7 @@ def _safe_rewrite(source, candidate, evidence=None, *, summary=False, current=Fa
     return len(a & b) / max(1, len(b)) >= (.45 if summary else .50)
 
 
-def _validate_rewrite(base, result, policy=None):
+def _validate_rewrite(base, result, policy=None, description=""):
     if not isinstance(result, dict):
         return None
     summary = result.get("summary")
@@ -260,6 +261,8 @@ def _validate_rewrite(base, result, policy=None):
         changed=[j for j,(old,new) in enumerate(zip(source["bullets"],safe)) if _norm(old)!=_norm(new)]
         for j in changed[max(0,len(safe)-floor):]:
             safe[j]=source["bullets"][j]
+        if i==0:
+            safe=enforce_current_ai_bullets(safe,source,description,positioned=True)
         if i==0 and all(_norm(old)==_norm(new) for old,new in zip(source["bullets"],safe)):
             print("PROFILE2 current-role rewrite rejected: no source-backed changed bullet",flush=True)
             return None
@@ -318,7 +321,7 @@ def _llm_full_resume(raw, base, terms, *, attempt=1, feedback=None, source_requi
         "No invented metrics, tools, services, domains, responsibilities, management experience, credentials, project names, dates or achievements. "
         "Never add a tool to work experience solely because the JD requests it or because it is listed as a general skill. "
         "Keep every bullet in its source position, anchored to the actual task; each is a concise engineering sentence. "
-        "Do not mix cloud providers or AI-era technologies in an employer unless established in that actual employer's source. "
+        "Do not mix cloud providers in an employer. AI project work belongs only in the most recent employer; follow current_role_ai_policy: one relevant AI bullet for regular technical JDs, multiple distinct relevant source-backed AI achievements when the JD explicitly requests them. Never transfer AI work between clients or invent tools. Preserve each source position and all metrics. "
         "Use the supplied coverage plan and factual evidence map as guidance, not as permission to invent qualifications. Candidate-declared general skills can be listed in Technical Skills without an employer bullet or additional evidence, but do not infer employer usage, duration, certification or achievement. "
         "Rewrite the summary and current role meaningfully; retain strong existing content and avoid repetitive wording. "
         "The profile is scored against both 95 percent targets; improve supported missing terms using feedback. "
@@ -334,6 +337,7 @@ def _llm_full_resume(raw, base, terms, *, attempt=1, feedback=None, source_requi
             "experience":[{"company":e["company"],"title":e["title"],"dates":e["dates"],
                            "bullets":e["bullets"],"historical_skills":e["environment"]} for e in base["experience"]]},
         "pre_generation_coverage_plan":plan,
+        "current_role_ai_policy":current_role_ai_plan(raw["description"],base["experience"][0]),
         "jd_evidence_policy":policy,
         "structure_contract":{"summary_paragraphs":1,"summary_target_words":len(base["summary"].split()),
                               "employer_bullet_counts":employer_counts,"skill_categories":list(base["skills"]),"page_count":2},
@@ -344,7 +348,7 @@ def _llm_full_resume(raw, base, terms, *, attempt=1, feedback=None, source_requi
         prompt["revision_mode"]=True
         prompt["audit_feedback"]=feedback
     def validate(result):
-        accepted=_validate_rewrite(base,result,policy)
+        accepted=_validate_rewrite(base,result,policy,raw["description"])
         if accepted is None:
             return None
         summary,bullets=accepted
@@ -382,7 +386,10 @@ def tailor(raw, base, plan, *, use_llm=True, attempt=1, feedback=None, source_re
             exp["bullets"] = _rank(values, terms)
         return out, "JD_TAILORED_LLM", 1
     for i, exp in enumerate(out["experience"]):
-        exp["bullets"] = _rank(base["experience"][i]["bullets"], terms)
+        values=base["experience"][i]["bullets"]
+        if i==0:
+            values=enforce_current_ai_bullets(values,base["experience"][i],raw["description"],positioned=True)
+        exp["bullets"] = _rank(values, terms)
     return out, "JD_TAILORED_EVIDENCE_PRIORITY", 0
 
 @lru_cache(maxsize=1)

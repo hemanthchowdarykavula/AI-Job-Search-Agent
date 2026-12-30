@@ -18,8 +18,8 @@ from app.cloud_policy import (
 )
 from app.master_resume import experience_bullet_counts, fixed_personal_facts, load_master_resume
 from app.resume_tailoring_policy import determine_tailoring_policy
-from app.resume_ai_policy import (AI_EXPERIENCE_PATTERN, acceptable_ai_bullet,
-                                  fidelity_ai_plan, non_ai_source_alternatives)
+from app.resume_ai_policy import (AI_EXPERIENCE_PATTERN, fidelity_ai_plan,
+                                  enforce_current_ai_bullets)
 
 EMPLOYER_DOMAIN_CONTEXT = {
     "Fidelity Investments": "financial services, trading, market data, investment risk, compliance, and portfolio analytics",
@@ -148,7 +148,7 @@ TAILORING PRIORITY:
 1. FIDELITY INVESTMENTS — fully JD-adaptive while remaining truthful and financial-domain coherent.
    - Select ONE cloud family from the JD: AWS, Azure, or GCP, using the supplied deterministic cloud selection.
    - New tools/services absent from the master may be added to Fidelity only when the current JD explicitly supports them.
-   - Include exactly one focused AI/ML accomplishment when the JD has a genuine connection to Fidelity's documented AI/ML data work. Tailor the wording to the JD's pipeline, programming, data quality, analytics, or collaboration duties. Do not blindly append a generic AI bullet or add JD-only AI tools. Never move AI-related experience to Cigna or Target.
+   - Use one focused AI/ML accomplishment for a normal technical JD when genuinely related to Fidelity's documented work. For explicit AI requirements, include additional distinct relevant current-project AI achievements as indicated by the policy. Tailor wording to actual JD duties; do not blindly append generic bullets or JD-only AI tools. Never move AI work to Cigna or Target.
 2. CIGNA HEALTHCARE — Azure historical baseline from the master resume.
    - Bullets MAY be rewritten for semantic JD alignment when useful; they do not have to remain verbatim.
    - Any technology mentioned in a rewritten Cigna bullet must already be supported by Cigna's master-backed historical stack and must be plausible for the Jan 2022-Dec 2023 employment period.
@@ -284,11 +284,12 @@ healthcare/claims/eligibility projects only; Target bullets retail/POS/inventory
 projects only. Each bullet should read as a concrete senior engineer's real contribution:
 action + technical method + data/system + business purpose or documented outcome, naturally
 written and concise. Never insert healthcare/retail context in Fidelity or cross-domain
-claims in Cigna/Target. When fidelity_ai_bullet_policy is non-null, include exactly one
-dedicated AI/ML bullet in Fidelity; match its emphasis to the actual JD and the selected
-source accomplishment. Do not copy a generic AI bullet into every resume or claim new
-AI tools from the job description. Keep the other Fidelity bullets focused on distinct
-engineering achievements, and never mention AI work under Cigna or Target. Retain original employer cloud/work evidence; do not switch cloud
+claims in Cigna/Target. When fidelity_ai_bullet_policy is non-null, follow its selected AI achievements:
+one dedicated AI/ML bullet for a normal technical JD; additional distinct relevant bullets
+when the JD explicitly requests AI/ML technologies or duties, within the policy's allowance.
+Match each bullet to an actual JD responsibility and its own Fidelity source accomplishment.
+Do not copy generic AI bullets or claim new employer AI tools from the JD. Keep the other
+Fidelity bullets distinct and never mention AI work under Cigna or Target. Retain original employer cloud/work evidence; do not switch cloud
 to match a JD if the source does not establish that cloud for that role. A candidate-declared skill may and should be explicitly listed in Technical Skills when relevant to the JD, without requiring a matching employer bullet. Preserve the source category and any Basic, training or familiarity qualifier; do not create invented work experience. Supplemental general productivity skills
 must only be presented as general skills/familiarity, never as employer-specific claims. Prefer a genuine related accomplishment
 over a falsely exact match. Do not add quantified results absent the master. Preserve fixed
@@ -850,66 +851,8 @@ def _compact_matrix_skills(skills):
 
 
 def _enforce_fidelity_ai_bullet(bullets, master_row, description):
-    """Keep one JD-connected AI bullet, preserving counts and quantified work.
-
-    The model may tailor the accomplishment naturally. If it omits the
-    AI-specific work or adds generic/unbacked AI claims, recover the best
-    relevant master accomplishment instead.
-    """
-    from app.ats_audit import _metric_tokens
-    plan = fidelity_ai_plan(description, master_row)
-    if not plan or not bullets:
-        return bullets
-    source = master_row["bullets"]
-    ai_indices = [i for i,b in enumerate(bullets) if AI_EXPERIENCE_PATTERN.search(b)]
-    candidates = [i for i in ai_indices
-                  if acceptable_ai_bullet(bullets[i],plan,master_row)]
-    chosen = max(candidates, key=lambda i: len(set(_bullet_key(bullets[i]).split()) &
-                                              set(_bullet_key(description).split())), default=None)
-    result = list(bullets)
-    if chosen is None:
-        # Prefer replacing another AI bullet, then the source-AI-like nonmetric
-        # bullet with the weakest JD overlap. Never sacrifice a measured result.
-        eligible = [i for i,b in enumerate(result) if not _metric_tokens(b)]
-        if not eligible:
-            return _enforce_fidelity_ai_bullet(list(source),master_row,description)
-        def rank(i):
-            terms = set(_bullet_key(result[i]).split())
-            overlap = max((len(terms & set(_bullet_key(b).split())) /
-                           max(1,len(terms | set(_bullet_key(b).split())))
-                           for b in plan["source_bullets"]),default=0)
-            jd_overlap = len(terms & set(_bullet_key(description).split()))
-            return (i in ai_indices, overlap, -jd_overlap, i)
-        chosen = max(eligible,key=rank)
-        result[chosen] = plan["fallback_bullet"]
-    # Do not repeat AI buzzwords in other bullets. Retain their supported
-    # non-AI project aspects or a distinct factual master achievement instead.
-    alternatives = non_ai_source_alternatives(master_row)
-    for index,b in enumerate(list(result)):
-        if index == chosen or not AI_EXPERIENCE_PATTERN.search(b):
-            continue
-        available = [x for x in alternatives if not AI_EXPERIENCE_PATTERN.search(x)
-                     and not any(_same_achievement(x,y) for j,y in enumerate(result) if j != index)]
-        if not available:
-            # A severely malformed draft can contain AI in nearly every slot.
-            # Rebuild from the distinct source history without fabricating work.
-            clean = [x for x in source if not AI_EXPERIENCE_PATTERN.search(x)]
-            clean.append(plan["fallback_bullet"])
-            for x in alternatives:
-                if len(clean) >= len(source):
-                    break
-                if not AI_EXPERIENCE_PATTERN.search(x) and not any(_same_achievement(x,y) for y in clean):
-                    clean.append(x)
-            if len(clean) == len(source):
-                return clean
-            raise RuntimeError("Cannot preserve the Fidelity history with one distinct AI accomplishment")
-        # Prefer retaining the source themes of the displaced bullet, then JD relevance.
-        old = set(_bullet_key(b).split())
-        jd = set(_bullet_key(description).split())
-        result[index] = max(available,key=lambda x: (
-            len(old & set(_bullet_key(x).split()))/max(1,len(old | set(_bullet_key(x).split()))),
-            len(jd & set(_bullet_key(x).split()))))
-    return result
+    """Use the shared most-recent-employer AI policy with Fidelity's facts."""
+    return enforce_current_ai_bullets(bullets, master_row, description, primary=True)
 
 
 def _normalize_experience(raw_experience, normalized_skills: dict, *, matrix_mode=False, description="") -> list[dict]:
